@@ -1,0 +1,2925 @@
+# ==============================================================================
+#  MOONBLADE - the Legend of the Broken Moon
+#  A science-fantasy adventure for wst 0.0.6.   Run in a real terminal (true colour, 80 x 24 or bigger):
+#        wst moonblade.wst
+#
+#  How the picture works: the character "▀" with one colour on top and another behind it shows TWO square
+#  pixels in one terminal cell, so an 80 x 24 terminal is an 80 x 48 pixel canvas ($PX). Every colour is a
+#  number in the palette ($PAL); the style text for every (top, bottom) pair is built once ($ST).
+#  (A counting loop "from 1 to N" runs BACKWARDS when N is 0, so loops that may be empty say "by 1".)
+# ==============================================================================
+
+$OX = 0; $OY = 0;                      # where the 80 x 24 game screen sits inside a bigger terminal
+$SCRIPTED = environment("MB_SCRIPTED") == "1";    # test runs: no waiting, no typing effect
+$PAL = []; $CIDS = {}; $LEG = {};
+$PX = []; $ST = []; $CYC = []; $DK1 = []; $DK2 = []; $DARKSET = [];
+$SCENE = "none";     # what is behind the windows right now: field / battle / none (set by the field loop and by battles)
+$WBG = "#0e1342";
+$S_WIN = "white on #0e1342";
+$S_BORDER = "bold #f4f4ff on #0e1342";
+$S_NAME = "bold #ffd84a on #0e1342";
+$S_DIM = "#9aa4d0 on #0e1342";
+$S_GOOD = "bold #7cf08c on #0e1342";
+$S_BAD = "bold #ff7a7a on #0e1342";
+
+# ------------------------------------------------------------------ colours
+function hexval $s {
+    $d = "0123456789abcdef";
+    return (find($d, $s[1]) - 1) * 16 + find($d, $s[2]) - 1;
+}
+function hx2 $n { $d = "0123456789abcdef"; $n = clamp(round($n), 0, 255); return $d[floor($n / 16) + 1] + $d[$n % 16 + 1]; }
+function rgbhex $r, $g, $b { return "#" + hx2($r) + hx2($g) + hx2($b); }
+function mix_hex $a, $b, $t {
+    $r1 = hexval(slice($a, 2, 3)); $g1 = hexval(slice($a, 4, 5)); $b1 = hexval(slice($a, 6, 7));
+    $r2 = hexval(slice($b, 2, 3)); $g2 = hexval(slice($b, 4, 5)); $b2 = hexval(slice($b, 6, 7));
+    return rgbhex($r1 + ($r2 - $r1) * $t, $g1 + ($g2 - $g1) * $t, $b1 + ($b2 - $b1) * $t);
+}
+function dark_hex $a, $f {
+    return rgbhex(hexval(slice($a, 2, 3)) * $f * 0.85, hexval(slice($a, 4, 5)) * $f * 0.95, hexval(slice($a, 6, 7)) * $f * 1.25);
+}
+# the number of a colour (made the first time it is asked for)
+function col $hex {
+    $hex = lowercase($hex);
+    $id = get_or($CIDS, $hex, 0);
+    if $id > 0 { return $id; }
+    add $hex to $PAL;
+    $id = length($PAL);
+    $CIDS[$hex] = $id;
+    return $id;
+}
+# "k:#1b1426 w:#ffffff" gives the one-letter names used in pixel art
+function leg_set $defs { for each $p in words($defs) { $LEG[slice($p, 1, 1)] = col(slice($p, 3, 9)); } }
+# pixel art written as "..kk../.kaak./..." (rows divided by /) becomes rows of colour numbers (0 = see-through)
+function art $text, $legend = nothing {
+    $lg = if $legend == nothing then $LEG else $legend;
+    $out = [];
+    for each $line in split($text, "/") {
+        $r = [];
+        for each $ch in $line { add get_or($lg, $ch, 0) to $r; }
+        add $r to $out;
+    }
+    return $out;
+}
+function mark_dark $ids { for each $i in $ids { add $i to $DARKSET; } }
+
+# after every colour has been named: darker copies for dark dungeons, then the style table
+function finalize_palette {
+    global $ST, $CYC, $DK1, $DK2;
+    $pairs = [];
+    for each $id in unique($DARKSET) {
+        add [$id, col(dark_hex($PAL[$id], 0.62)), col(dark_hex($PAL[$id], 0.3))] to $pairs;
+    }
+    $n = length($PAL);
+    $DK1 = for each $i from 1 to $n give 1;
+    $DK2 = for each $i from 1 to $n give 1;
+    for each $p in $pairs { $DK1[$p[1]] = $p[2]; $DK2[$p[1]] = $p[3]; $DK1[$p[2]] = $p[3]; $DK2[$p[2]] = 1; }
+    $CYC = for each $i from 1 to $n give $i;
+    $ST = [];
+    for each $a in $PAL {
+        $row = [];
+        for each $b in $PAL { add $a + " on " + $b to $row; }
+        add $row to $ST;
+    }
+}
+
+# ------------------------------------------------------------------ the pixel canvas ($PX: 48 rows of 80 colour numbers)
+function px_clear $c {
+    global $PX;
+    $row = for each $x from 1 to 80 give $c;
+    $PX = for each $y from 1 to 48 give $row;
+}
+function px_rect $x, $y, $w, $h, $c {
+    $x1 = max($x, 1); $x2 = min($x + $w - 1, 80); $y1 = max($y, 1); $y2 = min($y + $h - 1, 48);
+    if $x2 < $x1 or $y2 < $y1 { return nothing; }
+    for each $j from $y1 to $y2 by 1 { for each $i from $x1 to $x2 by 1 { $PX[$j][$i] = $c; } }
+}
+function px_put $x, $y, $c { if $x >= 1 and $x <= 80 and $y >= 1 and $y <= 48 { $PX[$y][$x] = $c; } }
+# draws a sprite (rows of colour numbers) with its top-left at x, y. s = scale, flat = one colour for every pixel (0 = real colours),
+# dis = 0..10 how much of it has dissolved away
+function stamp $spr, $x, $y, $s = 1, $flat = 0, $dis = 0 {
+    $rows = length($spr);
+    for each $j from 1 to $rows by 1 {
+        $row = $spr[$j];
+        $n = length($row);
+        for each $i from 1 to $n by 1 {
+            $c = $row[$i];
+            if $c > 0 and ($dis == 0 or ($i * 7 + $j * 13) % 10 >= $dis) {
+                if $flat > 0 { $c = $flat; }
+                if $s == 1 { px_put($x + $i - 1, $y + $j - 1, $c); }
+                else { px_rect($x + ($i - 1) * $s, $y + ($j - 1) * $s, $s, $s, $c); }
+            }
+        }
+    }
+}
+
+# paints the canvas onto the terminal (one put() per run of equal cells)
+function blit {
+    for each $r from 1 to 24 {
+        $top = $PX[$r * 2 - 1]; $bot = $PX[$r * 2];
+        $run = 0; $pa = 0; $pb = 0; $start = 1;
+        for each $x from 1 to 80 {
+            $a = $CYC[$top[$x]]; $b = $CYC[$bot[$x]];
+            if $a == $pa and $b == $pb { $run += 1; }
+            else {
+                if $run > 0 { put($OX + $start, $OY + $r, "▀" * $run, $ST[$pa][$pb]); }
+                $pa = $a; $pb = $b; $start = $x; $run = 1;
+            }
+        }
+        put($OX + $start, $OY + $r, "▀" * $run, $ST[$pa][$pb]);
+    }
+}
+# the same, but dark outside the light of a torch: $LIGHT[row][column] is 0 (bright) 1 (dim) 2 (dark) 3 (black)
+$LIGHT = [];
+function blit_dark {
+    for each $r from 1 to 24 {
+        $top = $PX[$r * 2 - 1]; $bot = $PX[$r * 2]; $lrow = $LIGHT[$r];
+        $run = 0; $pa = 0; $pb = 0; $start = 1;
+        for each $x from 1 to 80 {
+            $a = $CYC[$top[$x]]; $b = $CYC[$bot[$x]];
+            $lv = $lrow[$x];
+            if $lv == 1 { $a = $DK1[$a]; $b = $DK1[$b]; }
+            else if $lv == 2 { $a = $DK2[$a]; $b = $DK2[$b]; }
+            else if $lv >= 3 { $a = 1; $b = 1; }
+            if $a == $pa and $b == $pb { $run += 1; }
+            else {
+                if $run > 0 { put($OX + $start, $OY + $r, "▀" * $run, $ST[$pa][$pb]); }
+                $pa = $a; $pb = $b; $start = $x; $run = 1;
+            }
+        }
+        put($OX + $start, $OY + $r, "▀" * $run, $ST[$pa][$pb]);
+    }
+}
+function make_light $radius {
+    global $LIGHT;
+    $LIGHT = [];
+    for each $r from 1 to 24 {
+        $row = [];
+        for each $x from 1 to 80 {
+            $dx = ($x - 40.5) / 4; $dy = ($r * 2 - 1 - 22) / 4;
+            $d = sqrt($dx * $dx + $dy * $dy);
+            add (if $d <= $radius then 0 else if $d <= $radius + 1.2 then 1 else if $d <= $radius + 2.4 then 2 else 3) to $row;
+        }
+        add $row to $LIGHT;
+    }
+}
+
+# ------------------------------------------------------------------ text, windows, messages
+function text_at $x, $y, $text, $style { put($OX + $x, $OY + $y, $text, $style); }
+function fill_cells $x, $y, $w, $h, $style { fill_box($OX + $x, $OY + $y, $w, $h, " ", $style); }
+function wrap $text, $width {
+    $lines = []; $cur = "";
+    for each $w in words($text) {
+        if length($cur) == 0 { $cur = $w; }
+        else if length($cur) + 1 + length($w) <= $width { $cur += " " + $w; }
+        else { add $cur to $lines; $cur = $w; }
+    }
+    if length($cur) > 0 { add $cur to $lines; }
+    return $lines;
+}
+function nap $seconds { if not $SCRIPTED { wait($seconds); } }
+function window $x, $y, $w, $h {
+    fill_cells($x, $y, $w, $h, $S_WIN);
+    $bar = "═" * ($w - 2);
+    text_at($x, $y, "╔" + $bar + "╗", $S_BORDER);
+    text_at($x, $y + $h - 1, "╚" + $bar + "╝", $S_BORDER);
+    for each $j from $y + 1 to $y + $h - 2 by 1 { text_at($x, $j, "║", $S_BORDER); text_at($x + $w - 1, $j, "║", $S_BORDER); }
+}
+function redraw_scene {
+    if $SCENE == "field" { present_field(0, 0, 1); }
+    else if $SCENE == "battle" { render_battle(0); }
+}
+function is_confirm $k { return $k == "enter" or $k == "space" or $k == "z"; }
+function is_cancel $k { return $k == "escape" or $k == "x" or $k == "backspace"; }
+# waits for the confirm key (shows a blinking arrow in the corner of the message window)
+function wait_confirm {
+    if $SCRIPTED { $k = get_key(0); return nothing; }
+    $on = true;
+    while true {
+        text_at(76, 22, if $on then "▼" else " ", $S_NAME);
+        draw_screen();
+        $k = get_key(0.35);
+        if is_confirm($k) or is_cancel($k) { return nothing; }
+        $on = not $on;
+    }
+}
+function msg_window $who {
+    window(2, 17, 77, 7);
+    if $who != "" { text_at(5, 17, " " + $who + " ", $S_NAME); }
+}
+# one person speaking: the text appears a few letters at a time; any key shows it all
+function say $who, $text {
+    $who = fmt($who); $text = fmt($text);      # "<N>" becomes the hero's name everywhere
+    $lines = wrap($text, 71);
+    $i = 1;
+    while $i <= length($lines) {
+        $pg = slice($lines, $i, min($i + 3, length($lines)));
+        msg_window($who);
+        $skip = $SCRIPTED;
+        for each $li from 1 to length($pg) by 1 {
+            $line = $pg[$li];
+            if $skip { text_at(4, 18 + $li - 1, $line, $S_WIN); }
+            else {
+                $n = length($line); $k = 0;
+                while $k < $n {
+                    $k = min($n, $k + 2);
+                    text_at(4, 18 + $li - 1, slice($line, 1, $k), $S_WIN);
+                    draw_screen();
+                    if get_key(0.016) != "" { $skip = true; $k = $n; text_at(4, 18 + $li - 1, $line, $S_WIN); }
+                }
+            }
+        }
+        draw_screen();
+        wait_confirm();
+        $i += 4;
+    }
+}
+function say_all $who, $lines { for each $l in $lines { say($who, $l); } }
+# a list of choices: gives 1, 2, ... or 0 for cancel. lines = the choices, hints = optional help text for each
+function menu $x, $y, $w, $lines, $title = "", $start = 1, $hints = nothing, $fresh = true {
+    $n = length($lines);
+    if $n == 0 { return 0; }
+    if $fresh { redraw_scene(); }       # wipe whatever windows were left on the screen, so menus never pile up
+    $vis = min($n, 11);
+    $cur = clamp($start, 1, $n);
+    $top = 1;
+    while true {
+        if $cur < $top { $top = $cur; }
+        if $cur > $top + $vis - 1 { $top = $cur - $vis + 1; }
+        window($x, $y, $w, $vis + 2);
+        if $title != "" { text_at($x + 2, $y, " " + $title + " ", $S_NAME); }
+        for each $i from 1 to $vis by 1 {
+            $idx = $top + $i - 1;
+            $sel = $idx == $cur;
+            text_at($x + 2, $y + $i, if $sel then "▶" else " ", $S_NAME);
+            text_at($x + 4, $y + $i, pad_right($lines[$idx], $w - 6), if $sel then "bold white on #0e1342" else "#b4bce8 on #0e1342");
+        }
+        if $top > 1 { text_at($x + $w - 2, $y + 1, "▲", $S_DIM); }
+        if $top + $vis - 1 < $n { text_at($x + $w - 2, $y + $vis, "▼", $S_DIM); }
+        if $hints != nothing {
+            window(2, 21, 77, 4);
+            text_at(4, 22, slice($hints[$cur], 1, 72), $S_WIN);
+            if length($hints[$cur]) > 72 { text_at(4, 23, slice($hints[$cur], 73, 144), $S_WIN); }
+        }
+        draw_screen();
+        $k = get_key();
+        if $k == "up" { $cur = if $cur > 1 then $cur - 1 else $n; }
+        else if $k == "down" { $cur = if $cur < $n then $cur + 1 else 1; }
+        else if is_confirm($k) { return $cur; }
+        else if is_cancel($k) { return 0; }
+    }
+}
+function ask_yes_no $question {
+    msg_window("");
+    $ls = wrap(fmt($question), 71);
+    for each $i from 1 to min(length($ls), 4) by 1 { text_at(4, 18 + $i - 1, $ls[$i], $S_WIN); }
+    $c = menu(64, 12, 14, ["YES", "NO"], "", 1, nothing, false);
+    return $c == 1;
+}
+function snap $name { draw_screen(); show_inline(char_from(27) + "]SNAP " + $name + char_from(7)); }   # (used by the screenshot tests)
+function center_text $y, $text, $style { text_at(1 + floor((80 - length($text)) / 2), $y, $text, $style); }
+function commas $n {
+    $s = text(floor($n)); $out = "";
+    while length($s) > 3 { $out = "," + slice($s, length($s) - 2, length($s)) + $out; $s = slice($s, 1, length($s) - 3); }
+    return $s + $out;
+}
+# a key pressed while walking (several may be waiting: only the newest counts, so the hero stops when the key is let go)
+function drain_keys {
+    if $SCRIPTED { return ""; }
+    $last = "";
+    $k = get_key(0);
+    while $k != "" { $last = $k; $k = get_key(0); }
+    return $last;
+}
+function check_terminal {
+    $t = terminal_size();
+    if $t.width < 80 or $t.height < 24 {
+        show "MOONBLADE needs a terminal of at least 80 x 24 (this one is", $t.width, "x", $t.height, ").";
+        show "Please make the window bigger and start the game again.";
+        quit(1);
+    }
+    global $OX, $OY;
+    $OX = floor(($t.width - 80) / 2);
+    $OY = floor(($t.height - 24) / 2);
+}
+# ==============================================================================
+#  ART: the colours, the 4 x 4 pixel tiles, and the little people
+# ==============================================================================
+col("#000000");   # colour number 1 is black
+leg_set("k:#1b1426 w:#ffffff x:#f2ecd8 W:#c9d2e6 s:#8f9ab4 S:#5a6382 Z:#343a55");
+leg_set("g:#5cbc4a G:#3f9a3c l:#8ade5c f:#2f8a3a F:#1d5e2e j:#4fae50 t:#8a5428 T:#5c3418 b:#c48a4c B:#9a6634");
+leg_set("q:#b49a6c Q:#8a7650 d:#f0d88c D:#d4b468 n:#f8fcff N:#c6d8f0 i:#9ee0f4 v:#2c7ad4 V:#1e56ae u:#62b0f0");
+leg_set("r:#e03c3c R:#a02828 o:#f49436 y:#fadc4a Y:#c8a020 p:#9a52d0 P:#62309c m:#f088c0 c:#44d0d0 C:#1f8c9c");
+leg_set("e:#78788a E:#4e4e60 h:#9a9aa8 H:#666678 M:#3a2a58");
+$VOID = col("#000000"); $HUDID = col("#0e1342");
+$ID_WATER_A = $LEG["v"]; $ID_WATER_B = $LEG["u"];
+$ID_FIRE_A = $LEG["y"]; $ID_FIRE_B = $LEG["o"];
+
+$TART = {};      # tile character -> 4 rows of 4 colour numbers
+function tile $ch, $text { $TART[$ch] = art($text); }
+# --- the outdoors
+tile(".", "gggg/gGgg/gggl/ggGg");   tile("*", "gggg/gygg/gGgg/ggmg");   tile("f", "gjfg/ffFf/fFFf/gtGg");
+tile("T", "FjFF/FFfF/fFFF/FtFt");   tile("h", "gggg/glgg/llGg/lGGG");   tile("^", "gHng/hhhH/hhHH/HHHH");
+tile("~", "vvuv/uvvv/vvvu/vuvv");   tile("s", "dddd/dDdd/dddd/ddDd");   tile("c", "dgdd/dgdg/ggGg/dgdd");
+tile("b", "FFCF/CFFj/FCFF/jFCC");   tile("n", "nnnn/nNnn/nnnn/nnNn");   tile("p", "nnFn/nFFn/FFFF/nnTn");
+tile("x", "eEee/eeEe/EeeE/eEee");   tile("r", "qqqq/qQqq/qqqq/qqQq");   tile("=", "bBbB/BbBb/bBbB/BbBb");
+tile("a", "ZHZZ/HZZH/ZZHZ/RZZH");
+# --- places on the big map
+tile("V", "gRRg/RrrR/xwxx/xkkx");   tile("K", "RggW/WWWW/WsWs/WkkW");   tile("C", "gHHg/HkkH/HkkH/HHHH");
+tile("D", "gSSg/SSSS/SkkS/SSSS");   tile("S", "gYYg/gwwg/wwww/wsws");   tile("G", "gccg/cpPc/cpPc/gccg");
+tile("Y", "dWWd/eEEe/EeeE/dDdd");   tile("A", "gwwg/wWWw/WsSW/SkkS");   tile("Z", "gFFg/FfFF/FkkF/FFFF");
+tile("L", "pkkp/PPPP/PPkP/PkkP");   tile("U", "MkMk/pPPp/PkkP/MMMM");
+# --- towns and rooms
+tile("#", "sWss/SSSS/ssWs/SSSS");   tile("R", "RRrR/rrRr/RrRR/rRrr");   tile("Q", "CcCC/ccCc/CCcC/cCcc");
+tile("W", "xxxx/xcCx/xxxx/BBBB");   tile("w", "xxxx/xxxx/xxxx/BBBB");   tile("O", "BBBB/BTTB/BTyB/BTTB");
+tile("o", "kBBk/BtBB/BBtB/kBBk");   tile("_", "ssss/sSss/ssss/ssSs");   tile("-", "bbbB/bbbb/BbbB/bbbb");
+tile("+", "rrrr/rRrr/rrrr/rrRr");   tile(":", "sssS/ssss/Ssss/sssS");   tile("|", "BbBb/ggBg/gggg/gggg");
+tile("t", "bbbb/bBBb/bBBb/tkkt");   tile("B", "bwwb/rrrr/rRRr/bttb");   tile("$", "BBBB/bbbb/BBBB/tttt");
+tile("H", "TBBT/yRcm/BBBB/TBBT");   tile("X", "kBBk/BYYB/BBBB/kkkk");   tile("y", "kBBk/kkkk/BkkB/BBBB");
+tile("E", "qqqq/qQqQ/qqqq/QqQq");   tile("?", "gbbg/gBBg/ggtg/ggtg");   tile("F", "ssss/svws/swvs/ssss");
+tile("I", "sWWs/sWWs/sWWs/SSSS");   tile("&", "YyyY/rYYr/rrrr/RRRR");   tile(">", "ssss/sSSs/SkkS/kkkk");
+tile("<", "WWWW/ssss/SSSS/kkkk");   tile("!", "SsSS/SyoS/SSSS/SSSS");   tile("J", "tttt/tYYt/tYkt/tttt");
+tile("M", "mgmg/gmgm/mgmg/gmgm");   tile("(", "gSSg/SssS/SwyS/SSSS");   tile(")", "gSSg/SssS/SsSS/SSSS");   tile("%", "PZPZ/ZPpP/PZPZ/pPZP");   tile("@", "kyyk/yooy/yooy/kyyk");   tile(" ", "kkkk/kkkk/kkkk/kkkk");
+
+# a tile can be made again with other colours (dungeon themes): wall tile and floor tile from four colours each
+$THEMES = [];
+function theme $name, $wall, $floor, $a, $b, $c, $d {
+    $lg = {A: col($a); B: col($b); C: col($c); D: col($d); k: $LEG["k"]};
+    $TART[$wall] = art("ABAA/BBBB/AABA/BBBB", $lg);
+    $TART[$floor] = art("CCCC/CDCC/CCCC/CCCD", $lg);
+    mark_dark([$LEG["k"], col($a), col($b), col($c), col($d)]);
+    add {name: $name; wall: $wall; floor: $floor} to $THEMES;
+}
+theme("cave",      "1", "2", "#8a7a68", "#574a3c", "#7a6a56", "#64574a");
+theme("temple",    "3", "4", "#4fa070", "#2e6a48", "#86b078", "#6a9462");
+theme("keep",      "5", "6", "#9a9aac", "#62627a", "#aaa294", "#8c8676");
+theme("starship",  "7", "8", "#7088b0", "#3c4a6c", "#4a5878", "#3a4666");
+theme("lab",       "9", "0", "#8a58c8", "#523088", "#6844a0", "#583888");
+theme("fortress",  "[", "]", "#5a4a8a", "#2c2048", "#4c3c78", "#3a2c60");
+
+# which tiles you cannot walk through, which are water, which keep monsters away
+$SOLID = "~^Tpc#RQWwotIH$FB|?&!1357[9JXyM()";
+$ROADS = "rE=_-+:";
+function is_solid $ch { return contains($SOLID, $ch); }
+
+# --- a letter of the road, for walking
+mark_dark([$LEG["g"], $LEG["x"], $LEG["t"], $LEG["T"], $LEG["b"], $LEG["B"], $LEG["y"], $LEG["o"], $LEG["r"], $LEG["R"], $LEG["s"], $LEG["S"], $LEG["Z"], $LEG["Y"], $LEG["k"], $LEG["w"], $LEG["W"], $LEG["h"], $LEG["H"], $LEG["e"], $LEG["E"], $LEG["c"], $LEG["C"], $LEG["p"], $LEG["P"], $LEG["q"], $LEG["Q"], $LEG["u"], $LEG["v"], $LEG["V"], $LEG["m"]]);
+
+# ------------------------------------------------------------------ people: 6 x 8 pixels, feet at the bottom of a tile
+# 1 hair  2 skin  3 tunic  4 tunic shade  5 trousers  6 boots  7 trim / belt  8 cape  9 hat
+$HUMAN_DOWN_A = "x1111x/111111/1k22k1/x2222x/834438/x3773x/x5xx5x/x6xx6x";
+$HUMAN_DOWN_B = "x1111x/111111/1k22k1/x2222x/834438/x3773x/xx55xx/xx66xx";
+$HUMAN_UP_A =   "x1111x/111111/111111/x1111x/888888/x8888x/x5xx5x/x6xx6x";
+$HUMAN_UP_B =   "x1111x/111111/111111/x1111x/888888/x8888x/xx55xx/xx66xx";
+$HUMAN_L_A =    "x1111x/x11111/xk2211/x2221x/x3388x/x3378x/xx5xxx/xx6x6x";
+$HUMAN_L_B =    "x1111x/x11111/xk2211/x2221x/x3388x/x3378x/xxx5xx/xx6x6x";
+function mirror $spr { return for each $row in $spr give (for each $i from 1 to length($row) give $row[length($row) - $i + 1]); }
+function humanoid $look {
+    $lg = {"x": 0; "1": col($look.hair); "2": col($look.skin); "3": col($look.tunic); "4": col($look.trim);
+           "5": col($look.pants); "6": col($look.boots); "7": col($look.belt); "8": col($look.cape); "9": col($look.hat); "k": $LEG["k"]};
+    $deco = $look.deco;
+    $sets = {down: [$HUMAN_DOWN_A, $HUMAN_DOWN_B]; up: [$HUMAN_UP_A, $HUMAN_UP_B]; left: [$HUMAN_L_A, $HUMAN_L_B]};
+    $out = {};
+    for each $d in ["down", "up", "left"] {
+        $frames = [];
+        for each $t in $sets[$d] {
+            $rows = split($t, "/");
+            if $deco == "crown" { $rows[1] = "x7777x"; if $d == "down" { $rows[2] = "171171"; } }
+            else if $deco == "hat" { $rows[1] = "xx99xx"; $rows[2] = "x9999x"; }
+            else if $deco == "helm" { $rows[1] = "x9999x"; $rows[2] = "999999"; if $d == "down" { $rows[3] = "9k22k9"; } }
+            else if $deco == "beard" { if $d == "down" { $rows[4] = "x1111x"; } }
+            else if $deco == "long" { $rows[4] = if $d == "up" then "x1111x" else "x1221x"; $rows[5] = if $d == "up" then "811118" else "134431"; }
+            else if $deco == "bald" { $rows[1] = "xx22xx"; $rows[2] = "x2222x"; }
+            add art(join($rows, "/"), $lg) to $frames;
+        }
+        $out[$d] = $frames;
+    }
+    $out.right = [mirror($out.left[1]), mirror($out.left[2])];
+    return $out;
+}
+function look $hair, $skin, $tunic, $trim, $pants, $boots, $belt, $cape, $hat = "#888888", $deco = "none" {
+    return {hair: $hair; skin: $skin; tunic: $tunic; trim: $trim; pants: $pants; boots: $boots; belt: $belt; cape: $cape; hat: $hat; deco: $deco};
+}
+$LOOKS = {
+  hero:     look("#e0782a", "#f6c898", "#3a6ad8", "#2848a8", "#6a4a2a", "#3a2418", "#f8d848", "#e03c3c");
+  hero_moon:look("#fff0a0", "#f6c898", "#f4f4ff", "#c0c8f0", "#f4f4ff", "#8a5aca", "#f8d848", "#b060ff");
+  man:      look("#7a4a2a", "#f0c090", "#c07a3a", "#8a5428", "#5a4a3a", "#3a2418", "#8a5428", "#8a5428");
+  woman:    look("#c84a2a", "#f6c898", "#d85a9a", "#a03a72", "#d85a9a", "#6a3a2a", "#f4c0d8", "#a03a72", "#888888", "long");
+  elder:    look("#e8e8f0", "#f0c090", "#7a5aa8", "#5a3a88", "#5a3a88", "#3a2418", "#c8a020", "#5a3a88", "#888888", "beard");
+  kid:      look("#e8b030", "#f6c898", "#58b848", "#3a8a30", "#4a5a8a", "#3a2418", "#58b848", "#3a8a30");
+  guard:    look("#6a4a2a", "#f0c090", "#4a5a8a", "#323e68", "#323e68", "#2a2a3a", "#c8a020", "#4a5a8a", "#aab4c8", "helm");
+  king:     look("#c8c8d8", "#f0c090", "#c82828", "#8a1818", "#6a1818", "#3a2418", "#f8d848", "#f8f4e8", "#f8d848", "crown");
+  princess: look("#f8d848", "#f6c898", "#f0a0d0", "#c870a8", "#f0a0d0", "#8a4a6a", "#f8d848", "#f0a0d0", "#f8d848", "long");
+  merchant: look("#3a2a1a", "#e8b080", "#58a060", "#3a7040", "#3a5a3a", "#3a2418", "#f8d848", "#58a060", "#c8a020", "hat");
+  outlaw:   look("#5a8a3a", "#f0c090", "#3a8a50", "#26683a", "#6a4a2a", "#3a2418", "#8a5428", "#26683a", "#3a8a50", "hat");
+  barbarian:look("#2a1a10", "#e8a878", "#c89a68", "#9a6a3a", "#6a4a2a", "#3a2418", "#8a5428", "#8a5428");
+  mage:     look("#e8e8f0", "#f0c090", "#5a4ac8", "#3a2a98", "#3a2a98", "#2a1a3a", "#f8d848", "#5a4ac8", "#5a4ac8", "hat");
+  sorceress:look("#f8f0c0", "#f6d8b0", "#f4f4ff", "#a0a8d8", "#d8d8f0", "#8a6aca", "#f8d848", "#70a8f0", "#f8d848", "long");
+  nomad:    look("#3a2a1a", "#c89060", "#e8d8b0", "#c8b080", "#c8b080", "#5a3a28", "#8a5428", "#e8d8b0", "#e8d8b0", "hat");
+  sailor:   look("#2a3a6a", "#f0c090", "#f4f4ff", "#3a6ad8", "#3a4a7a", "#2a2a3a", "#3a6ad8", "#3a6ad8");
+  knight:   look("#c8c8d8", "#f0c090", "#c8d0e0", "#8a94b0", "#8a94b0", "#4e5470", "#e03c3c", "#e03c3c", "#c8d0e0", "helm");
+  villain:  look("#e8e8e8", "#f0f0e8", "#3a1a5a", "#2a1040", "#2a1040", "#1a1020", "#e03c3c", "#7a1a2a", "#1a1020", "helm");
+  scholar:  look("#8a8a98", "#f0c090", "#6a8a9a", "#4a6a7a", "#4a5a6a", "#3a2418", "#c8a020", "#6a8a9a", "#888888", "bald");
+};
+$SPR = {};         # look name -> {down: [frame, frame], up: ..., left: ..., right: ...}
+for each $nm in keys($LOOKS) { $SPR[$nm] = humanoid($LOOKS[$nm]); }
+$CHEST_GOLD = $LEG["y"];
+
+# a few animals and machines (not people-shaped): 6 x 8, same idea
+function creature $text, $legend { return art($text, merge(merge($LEG, {"x": 0}), $legend)); }
+$SPR_EXTRA = {
+  cat:   creature("xxxxxx/xxxxxx/xxxxxx/1x1xxx/11111x/1k1k1x/x111x1/x1x1x1", {"1": col("#e8a050")});
+  robot: creature("xx11xx/x1111x/1k11k1/x1111x/222222/x2332x/x2xx2x/x3xx3x", {"1": col("#c8d0e0"), "2": col("#8a94b0"), "3": col("#44d0d0")});
+  frog:  creature("xxxxxx/xxxxxx/x1xx1x/1k11k1/111111/x1111x/x1xx1x/x1xx1x", {"1": col("#5cbc4a")});
+  ghost: creature("xx11xx/x1111x/1k11k1/111111/111111/111111/1x11x1/xx11xx", {"1": col("#c8d8f0")});
+};
+for each $nm in keys($SPR_EXTRA) { $SPR[$nm] = {down: [$SPR_EXTRA[$nm], $SPR_EXTRA[$nm]]; up: [$SPR_EXTRA[$nm], $SPR_EXTRA[$nm]]; left: [$SPR_EXTRA[$nm], $SPR_EXTRA[$nm]]; right: [mirror($SPR_EXTRA[$nm]), mirror($SPR_EXTRA[$nm])]}; }
+# ==============================================================================
+#  ART: monster shapes. Only the LEFT half is written; the right half is its mirror image.
+#  Regular monsters are 12 x 12 pixels (6 columns written), bosses 16 x 16 (8 columns written).
+#  Colours:  1 light  2 body  3 shade  4 extra     k outline  w white  r red  y yellow  p purple  c cyan
+# ==============================================================================
+$SHAPES = {};
+function shape $name, $rows { $SHAPES[$name] = $rows; }
+
+shape("slime", "....../....kk/...k11/..k112/.k1222/.k1wk2/.k2222/k22222/k222kk/k33333/.kkkkk/......");
+shape("bat", "....../....k./k...k2/kk.k22/k2kk2w/k22k22/.k2kkr/..kk.k/....../....../....../......");
+shape("hound", "....../.k..../.k2k../.k22kk/.k2222/k22wk2/k22222/k22444/.k24kk/.k2rrw/..kkkk/......");
+shape("mushroom", "..kkkk/.k1122/k1w222/k1ww22/k22222/kkkkkk/..k444/..k4k4/..k444/..k4kk/.kk444/.kkkkk");
+shape("treant", "..k.kk/.k1112/k12222/k22222/.k3333/..k444/..k4k4/..k444/..k4kk/.k4444/kk4kkk/k.k...");
+shape("skeleton", "..kkkk/.kwwww/.kwwww/.kwkkw/.kwkkw/..kwww/..kwkw/..kkkk/.kwwkw/kwwkww/kwwwww/.k.kk.");
+shape("imp", "k...../k1..../.k1122/.k1222/.kwk22/.k2222/..kkrr/.k2222/kk2222/k.k2.k/..k.k./..kk.k");
+shape("toad", "....../..kk.k/.kwkk1/k11122/k22222/k2k222/k22222/k3k3kk/k33333/.k3k3k/..kk.k/......");
+shape("ghost", "..kkkk/.k1111/k11111/k1wk12/k1wk22/k22222/k22222/k22222/k22k22/.k2.k2/..k..k/......");
+shape("golem", "..kkkk/.k1112/.k1222/.kwk2w/.k2222/kk3333/k44444/k44444/k4k4k4/k.k4k4/..k.k./..kkkk");
+shape("cactus", ".....4/...kk1/..k112/k.k1wk/kkk122/k1k222/k1k2kk/kk.k22/..k222/..k233/..kk33/...kkk");
+shape("robot", "..k4kk/.k1111/.k2222/.kckcc/.k2222/kk3333/k22222/k2k2k2/k22222/k33333/.k4k4k/.kkkkk");
+shape("mimic", "....../.kkkkk/kBBBBB/kBBBBB/kkkkkk/kwkwkw/kk4444/kk4rrr/kkwkwk/kBBBBB/kBBBBB/.kkkkk");
+shape("knight", "....k4/...kk4/..k111/.k1122/.krrk2/.k2222/kk3222/k22222/k2k222/kk3333/.k3k3k/.kkkkk");
+shape("wizard", ".....k/....k1/...k11/..k112/k33333/.k4wk4/.k4444/..kwww/.kwwww/k33www/k33333/kkkkkk");
+shape("squid", "..kkkk/.k1111/k11111/k12222/k2wk22/k22222/.k3333/.k3k3k/k.k.k./k.k.k./.k.k.k/......");
+shape("crab", "kk..../k1k..k/kk1kkw/.k1111/.k1w11/.k2222/kk2222/k3k3k3/k.k.k./k.k.k./....../......");
+shape("troll", "..kkkk/.k1111/.k2222/.kwkww/.k2222/.kk4kk/kk2222/k22222/k22k22/k33333/.k3k3k/.kkkkk");
+
+# bosses: 16 x 16 (8 columns written)
+shape("b_slime", "..y.y.y./.kyyyyk./...kkkkk/..k11111/.k112222/k1222222/k12wk222/k12wk222/k2222222/k22k222k/k222kkkk/k3222222/k3333333/.k333333/..kkkkkk/........");
+shape("b_brute", "..kkkkkk/.k111111/.k122222/.kk2kkkk/.kwk2kwk/.k222222/..k22rrr/kk2yykk2/k2222222/k2222222/k2k2kk22/k222k222/k333k333/k333k333/.kkk.kkk/........");
+shape("b_snake", "..kkkkkk/.k111111/k1122222/k1222222/k12wk222/k12wk222/k2222222/.k22kwrr/.kk22222/..k22222/..k2k444/..k22222/..kk4444/.kk44444/kk444444/kkkkkkkk");
+shape("b_robot", "...kkkk./..kyyyyk/..k1111k/.kk2cc2k/.k122222/.kk2222k/kk333333/k4443333/k44kkk22/k4k22222/kkk2k2k2/.k222222/.k3k33k3/.k3k33k3/kk4kk4kk/kkkkkkkk");
+shape("b_witch", "....kk../...k11k./..k1111k/..k1kkkk/..kwk2k2/..k22222/...k2rrk/..kk3333/.k333333/k3333333/k4333333/k4k33333/k..k3333/....kk33/.....kkk/........");
+shape("b_dragon", "k...k.../kk..kk../k2kk2k../.k22222k/.k2w2222/.k222k2r/k2222kkk/k2222444/kk222444/.kk22444/..k22333/.kk2k333/kk4k.k33/k44k..k3/kkk...kk/........");
+shape("b_vexor", "..kkkkk./.kk11kkk/.k1wwwww/.kwkwkwk/.kwkwkwk/..kwwwww/..kkwkwk/.kk4444k/kk333333/k3333333/k3k33333/k3k33333/k3k33333/k3kk3333/kkk.kkkk/........");
+shape("b_eater", "..kkkkkk/.k111111/k1111222/k1122222/k122rrrr/k22rywwy/k22rwwww/k22rwkwk/k222rwww/k2222rrr/k22222kk/.k2222k3/.kk22333/..kk3333/...kkkkk/........");
+
+# turns a shape and a set of four colours into a sprite (rows of colour numbers)
+function mon_sprite $shape, $c1, $c2, $c3, $c4 {
+    $lg = merge($LEG, {"1": col($c1); "2": col($c2); "3": col($c3); "4": col($c4); "B": col($c3)});
+    $rows = [];
+    for each $r in split($SHAPES[$shape], "/") { add $r + reverse($r) to $rows; }
+    return art(join($rows, "/"), $lg);
+}
+# ==============================================================================
+#  DATA: the hero's growth, items, spells and monsters
+# ==============================================================================
+
+# ---- the hero grows with his level (1 to 30)
+function xp_need $level { return floor(4.5 * (max($level, 1) - 1) ^ 2.3); }       # total experience needed to BE this level
+function base_hp $level { return 18 + 10 * $level + floor($level * $level / 5); }
+function base_mp $level { return 2 + 3 * $level; }
+
+# ---- items. kind: heal / mp / weapon / armor / shield / helm / tool.  power = HP given, MP given, or attack / defence added
+$ITEMS = {};
+function item $id, $name, $kind, $power, $price, $desc { $ITEMS[$id] = {name: $name; kind: $kind; power: $power; price: $price; desc: $desc}; }
+item("herb",     "Moon Herb",       "heal",   40, 10,  "A silvery leaf. Restores 40 HP. Tastes like minty socks.");
+item("tonic",    "Star Tonic",      "heal",  130, 55,  "A sparkling blue drink. Restores 130 HP.");
+item("elixir",   "Comet Elixir",    "heal",  400, 260, "Tastes of lightning. Restores 400 HP.");
+item("nectar",   "Sun Nectar",      "heal", 9999, 700, "Restores ALL of your HP. Bees are very proud of this.");
+item("manadrop", "Mana Drop",       "mp",     25, 45,  "A fizzy candy. Restores 25 MP.");
+item("manadew",  "Mana Dew",        "mp",     80, 160, "Dew from the moon-flower. Restores 80 MP.");
+item("holywater","Holy Water",      "tool",    0, 30,  "Sprinkle it on yourself: weak monsters stay away for 100 steps.");
+item("feather",  "Warp Feather",    "tool",    0, 45,  "Toss it in the air and you fly back to the last town you visited.");
+item("brasskey", "Brass Key",       "tool",    0, 50,  "Opens one locked door, then crumbles to dust.");
+item("lantern",  "Moon Lantern",    "tool",    0, 60,  "Lights up dark places. You carry it automatically.");
+item("whistle",  "Hawk Whistle",    "tool",    0, 0,   "Blow it outside, near the sea, and your skiff the Rusty Hawk sails over to you from wherever she is.");
+item("rusty",    "Rusty Sword",     "weapon",  3, 8,   "It has seen better days. So has the rust.");
+item("bronze",   "Bronze Sword",    "weapon",  8, 90,  "Shiny and cheap.");
+item("iron",     "Iron Sword",      "weapon", 14, 280, "A proper sword for a proper hero.");
+item("steel",    "Steel Blade",     "weapon", 22, 760, "Sharp enough to cut a rumour in half.");
+item("great",    "Barbarian Greatsword", "weapon", 32, 1900, "Heavy. Loud. Perfect.");
+item("plasma",   "Plasma Sabre",    "weapon", 38, 3400, "A blade of humming light. Pew pew.");
+item("glow",     "Glowblade",       "weapon", 44, 5000, "An ancient laser sword. Smells faintly of ozone and adventure.");
+item("moonblade","Moonblade",       "weapon", 62, 0,   "The legendary blade, whole again. It glows when it is proud of you.");
+item("cloth",    "Cloth Tunic",     "armor",   2, 5,   "Comfy. Not protective.");
+item("leather",  "Leather Armor",   "armor",   6, 70,  "Smells like a cow, defends like one too.");
+item("chain",    "Chain Mail",      "armor",  11, 250, "A jingly shirt of rings.");
+item("plate",    "Plate Mail",      "armor",  18, 700, "Proper shiny armour. Do not sit down in it.");
+item("furs",     "Barbarian Furs",  "armor",  22, 1500,"Wolf pelts. Very stylish, very smelly.");
+item("star",     "Starweave Vest",  "armor",  30, 3000,"Woven from starlight and mild optimism.");
+item("solar",    "Solar Plate",     "armor",  38, 5200,"Armour that glows like the sun.");
+item("moonmail", "Moon Mail",       "armor",  48, 0,   "Armour of the Moon Knights.");
+item("wood",     "Wooden Shield",   "shield",  3, 40,  "It is a plank with a handle.");
+item("ironshield","Iron Shield",    "shield",  6, 150, "Dented in all the right places.");
+item("knight",   "Knight Shield",   "shield", 10, 500, "Has a lion on it. Possibly a very sad lion.");
+item("photon",   "Photon Shield",   "shield", 15, 1800,"A shimmering force field on a stick.");
+item("moonshield","Moon Shield",    "shield", 22, 0,   "It reflects moonlight and bad vibes.");
+item("cap",      "Leather Cap",     "helm",    2, 30,  "A hat. A brave hat.");
+item("ironhelm", "Iron Helm",       "helm",    5, 180, "Makes a satisfying clong.");
+item("steelhelm","Steel Helm",      "helm",    8, 600, "Shiny. Pointy. Stylish.");
+item("starhelm", "Star Helm",       "helm",   12, 2500,"It twinkles at the right moments.");
+item("moonhelm", "Moon Helm",       "helm",   16, 0,   "A crown for someone who punches monsters.");
+function item_name $id { return if $id == "" then "-" else $ITEMS[$id].name; }
+function item_power $id { return if $id == "" then 0 else $ITEMS[$id].power; }
+
+# ---- spells. kind: heal / hurt / sleep / buff / warp / exit
+$SPELLS = {};
+function spell $id, $name, $level, $mp, $kind, $power, $desc { $SPELLS[$id] = {name: $name; level: $level; mp: $mp; kind: $kind; power: $power; desc: $desc}; }
+spell("mend",     "Mend",          3,  3,  "heal",  35,  "Heals a little. (Field or battle)");
+spell("zap",      "Zap",           5,  4,  "hurt",  24,  "A small bolt of lightning.");
+spell("snooze",   "Snooze",        8,  3,  "sleep",  0,  "Puts a monster to sleep. Bosses are insomniacs.");
+spell("warp",     "Moon Leap",     9,  4,  "warp",   0,  "Leap back to the last town you visited. (Field only)");
+spell("skedaddle","Skedaddle",    11,  3,  "exit",   0,  "Leave a dungeon at once. (Field only)");
+spell("mend2",    "Greater Mend", 12,  8,  "heal", 120,  "Heals a lot. (Field or battle)");
+spell("blaze",    "Blaze",        14,  9,  "hurt",  72,  "A ball of fire.");
+spell("barrier",  "Barrier",      16,  6,  "buff",   0,  "Raises your defence for the whole battle.");
+spell("starfall", "Starfall",     20, 16,  "hurt", 165,  "Drops a small star on a monster.");
+spell("mend3",    "Full Mend",    24, 20,  "heal", 9999, "Heals ALL your HP. (Field or battle)");
+spell("moonbeam", "Moonbeam",     27, 30,  "hurt", 320,  "The Moon's own spotlight. Ouch.");
+
+# ---- monsters.  mon(id, name, shape, four colours, zone, hp, attack, defence, agility, experience, gold, special)
+# special: fast  double  zap  sleep  steal  thorn  flee  split  fire
+$MONS = {}; $ZONES = {}; $MSPR = {};
+function mon $id, $name, $shape, $c1, $c2, $c3, $c4, $zone, $hp, $atk, $def, $agi, $xp, $gold, $ab {
+    $MONS[$id] = {name: $name; shape: $shape; zone: $zone; hp: $hp; atk: $atk; def: $def; agi: $agi; xp: $xp; gold: $gold; ab: $ab; boss: $zone == "boss"};
+    $MSPR[$id] = mon_sprite($shape, $c1, $c2, $c3, $c4);
+    if $zone != "boss" { if not contains(keys($ZONES), $zone) { $ZONES[$zone] = []; } add $id to $ZONES[$zone]; }
+}
+mon("gloop", "Gloop", "slime", "#a4f070", "#5cc840", "#2a8a30", "#f8f080", "plains", 8, 5, 1, 4, 3, 3, "");
+mon("mothbat", "Moth Bat", "bat", "#f0b070", "#c07838", "#7a4a20", "#fff0a0", "plains", 10, 6, 2, 12, 3, 4, "fast");
+mon("scruff", "Scruffhound", "hound", "#c8a878", "#9a7848", "#5e4428", "#f0e0c0", "plains", 16, 8, 3, 6, 5, 6, "");
+mon("mushling", "Mushling", "mushroom", "#f06a6a", "#d03a3a", "#8a1e2a", "#f4ead0", "plains", 18, 7, 3, 5, 6, 6, "sleep");
+mon("dripper", "Drip Gloop", "slime", "#9ee0ff", "#4aa8f0", "#2858b8", "#f8f8ff", "grotto", 25, 12, 7, 8, 4, 4, "");
+mon("cavebat", "Cave Bat", "bat", "#a08ac8", "#6a4a98", "#3a2468", "#f8d848", "grotto", 33, 12, 7, 20, 6, 5, "fast");
+mon("rattler", "Rattler", "skeleton", "#f4f4f4", "#e0e0e0", "#b0b0c0", "#f4f4f4", "grotto", 39, 12, 7, 12, 6, 5, "");
+mon("rubble", "Rubble Pest", "golem", "#b0a090", "#8a7a68", "#5a4e42", "#6a5a48", "grotto", 53, 13, 7, 10, 9, 8, "");
+mon("twiggit", "Twiggit", "treant", "#8ae05a", "#4aa83a", "#2a6a2a", "#8a5a30", "forest", 54, 18, 10, 14, 13, 12, "");
+mon("wolf", "Wild Wolf", "hound", "#c8ccd8", "#8a90a8", "#50566c", "#f8f8ff", "forest", 54, 11, 10, 14, 13, 12, "double");
+mon("imp", "Forest Imp", "imp", "#7ad870", "#4ab048", "#2a7a30", "#f8d848", "forest", 54, 14, 10, 14, 13, 12, "zap");
+mon("toadstool", "Toadstool", "mushroom", "#c898f0", "#9a58d0", "#5a2a90", "#f4ead0", "forest", 49, 18, 10, 14, 13, 12, "sleep");
+mon("guard", "Sheriff's Guard", "knight", "#b0e0a0", "#5aa850", "#2a6a2a", "#f8d848", "keep", 66, 24, 12, 16, 16, 14, "");
+mon("bandit", "Tax Goblin", "imp", "#8a6ac8", "#4a3a88", "#2a1a50", "#ff5050", "keep", 59, 24, 12, 16, 16, 14, "steal");
+mon("keepskel", "Dungeon Bones", "skeleton", "#e8d8b0", "#c8b080", "#8a7a50", "#e8d8b0", "keep", 66, 24, 12, 16, 16, 14, "");
+mon("bogtoad", "Bog Toad", "toad", "#98d050", "#68a838", "#3a7028", "#e8e070", "swamp", 74, 28, 13, 17, 24, 22, "");
+mon("wisp", "Bog Wisp", "ghost", "#c0ffc0", "#70e090", "#30a060", "#ffffff", "swamp", 67, 28, 13, 17, 24, 22, "sleep");
+mon("bogloop", "Bog Gloop", "slime", "#9ac078", "#5a8a48", "#2a4a28", "#c8e070", "swamp", 98, 29, 15, 15, 36, 32, "");
+mon("rockbiter", "Rock Biter", "golem", "#b0a090", "#8a7a68", "#5a4e42", "#6a5a48", "mount", 135, 38, 20, 18, 54, 49, "");
+mon("harpy", "Harpy", "imp", "#f0a0c0", "#d06088", "#8a3058", "#f8d848", "mount", 86, 37, 18, 28, 36, 32, "fast");
+mon("troll", "Mountain Troll", "troll", "#98b080", "#688850", "#3a5a30", "#8a6a48", "mount", 135, 38, 20, 18, 54, 49, "");
+mon("axeskel", "Axe Skeleton", "skeleton", "#e8d8b0", "#c8b080", "#8a7a50", "#e8d8b0", "mount", 101, 23, 18, 20, 36, 32, "double");
+mon("tguard", "Temple Guard", "knight", "#b0e0a0", "#5aa850", "#2a6a2a", "#f8d848", "temple", 113, 41, 20, 21, 32, 29, "");
+mon("viper", "Viper Acolyte", "wizard", "#a8e8a0", "#50b060", "#2a7040", "#f8d848", "temple", 102, 41, 20, 21, 32, 29, "sleep");
+mon("scarab", "Scarab Golem", "golem", "#98d8a0", "#58a870", "#306a48", "#f8d848", "temple", 151, 42, 22, 19, 48, 43, "");
+mon("dunecrab", "Dune Crab", "crab", "#f8d890", "#e0a860", "#a07030", "#ffffff", "desert", 136, 51, 25, 24, 64, 58, "");
+mon("cactus", "Cactus Cutie", "cactus", "#80d870", "#48a848", "#2a6a30", "#f070a0", "desert", 136, 51, 30, 24, 64, 58, "thorn");
+mon("scrapper", "Scrapper", "robot", "#d0a070", "#a06a40", "#603a20", "#e8a030", "desert", 136, 51, 25, 24, 64, 58, "");
+mon("deshound", "Desert Hound", "hound", "#f0d098", "#d0a060", "#906830", "#fff0c8", "desert", 136, 32, 25, 24, 64, 58, "double");
+mon("rustbot", "Rustbot", "robot", "#d0a070", "#a06a40", "#603a20", "#e8a030", "starship", 144, 54, 26, 25, 59, 53, "");
+mon("drone", "Sentry Drone", "bat", "#d0d8e8", "#98a4c0", "#5e6a8a", "#44d0d0", "starship", 144, 43, 26, 25, 59, 53, "zap");
+mon("chrome", "Chrome Gloop", "slime", "#e8eef8", "#b0bccf", "#6a7890", "#ffffff", "starship", 79, 53, 70, 22, 369, 552, "flee");
+mon("gremlin", "Gear Gremlin", "imp", "#e0d0a0", "#a89870", "#605038", "#44d0d0", "lab", 150, 66, 30, 28, 73, 66, "steal");
+mon("clockknight", "Clockwork Knight", "knight", "#e8d8a0", "#c0a060", "#7a6030", "#44d0d0", "lab", 222, 68, 34, 26, 110, 99, "");
+mon("timewisp", "Time Wisp", "ghost", "#e8d0ff", "#b080f0", "#6a40b0", "#ffffff", "lab", 150, 66, 30, 28, 73, 66, "sleep");
+mon("frostgloop", "Frost Gloop", "slime", "#9ee0ff", "#4aa8f0", "#2858b8", "#f8f8ff", "snow", 183, 73, 33, 30, 125, 112, "");
+mon("icewolf", "Ice Wolf", "hound", "#f0f8ff", "#b0d0f0", "#6890c8", "#ffffff", "snow", 183, 45, 33, 30, 125, 112, "double");
+mon("frostimp", "Frost Imp", "imp", "#a0e0ff", "#60b0f0", "#3070c0", "#ffffff", "snow", 183, 58, 33, 30, 125, 112, "zap");
+mon("icegolem", "Ice Golem", "golem", "#e0f4ff", "#a0d0f0", "#6090c0", "#c0e8ff", "snow", 302, 73, 50, 27, 263, 394, "");
+mon("yeti", "Yeti", "troll", "#f0f4ff", "#c8d4f0", "#8a98c0", "#6aa8f0", "snow", 243, 76, 37, 28, 188, 169, "");
+mon("squid", "Sea Squid", "squid", "#f080b0", "#d04888", "#8a2058", "#ffffff", "sea", 151, 57, 28, 26, 76, 68, "");
+mon("seacrab", "Armoured Crab", "crab", "#80c0f0", "#3a80d0", "#1a4a98", "#ffffff", "sea", 202, 59, 30, 24, 114, 103, "");
+mon("darkknight", "Dark Knight", "knight", "#c0b0e0", "#7a6aa8", "#3a2a68", "#ff4040", "fort", 300, 100, 45, 34, 212, 191, "");
+mon("bonetrooper", "Bonetrooper", "skeleton", "#c8e0ff", "#8ab4f0", "#4a70b8", "#f4f4f4", "fort", 225, 60, 41, 36, 141, 127, "double");
+mon("voidwiz", "Void Wizard", "wizard", "#8a7ad0", "#4a3a98", "#2a1a60", "#ff60ff", "fort", 225, 78, 41, 36, 141, 127, "zap");
+mon("chaosimp", "Chaos Imp", "imp", "#8a6ac8", "#4a3a88", "#2a1a50", "#ff5050", "fort", 191, 97, 41, 44, 141, 127, "fast");
+mon("moonmimic", "Moon Mimic", "mimic", "#b090e0", "#7a5ac0", "#4a3090", "#f8d848", "fort", 270, 100, 45, 34, 212, 191, "sleep");
+mon("spooky", "Spooky Ghost", "ghost", "#e8f4ff", "#b8d4f0", "#80a4d0", "#ffffff", "grotto", 35, 12, 7, 12, 6, 5, "sleep");
+mon("mimic", "Mimic", "mimic", "#c48a4c", "#9a6634", "#5c3418", "#d02030", "keep", 88, 25, 13, 14, 25, 22, "");
+mon("gloopzilla", "Gloopzilla, King of Goo", "b_slime", "#a4f070", "#5cc840", "#2a8a30", "#f8f080", "boss", 129, 17, 9, 14, 54, 108, "split");
+mon("skrag", "Sheriff Skrag", "b_brute", "#e8eef8", "#b0bccf", "#6a7890", "#ffffff", "boss", 285, 35, 16, 19, 352, 704, "double");
+mon("gorgoth", "Gorgoth the Serpent Priest", "b_snake", "#a4f070", "#5cc840", "#2a8a30", "#f8f080", "boss", 473, 55, 27, 24, 973, 1946, "sleep");
+mon("grumble", "General Grumblebolt", "b_robot", "#d0d8e8", "#98a4c0", "#5e6a8a", "#44d0d0", "boss", 710, 77, 36, 29, 1964, 3928, "zap");
+mon("wyrm", "The Dread Wyrm", "b_dragon", "#ffa070", "#f05030", "#a02018", "#ffe060", "boss", 878, 89, 42, 32, 2752, 5504, "fire");
+mon("nyx", "Madame Nyx", "b_witch", "#8a6ac8", "#4a3a88", "#2a1a50", "#ff5050", "boss", 949, 117, 49, 37, 4408, 8816, "zap");
+mon("vexor", "Lord Vexor", "b_vexor", "#c0b0e0", "#7a6aa8", "#3a2a68", "#ff4040", "boss", 1204, 121, 54, 39, 5196, 10392, "zap");
+mon("eater", "Vexor the Moon Eater", "b_eater", "#b898f0", "#7a5ac8", "#4a2a98", "#f8d848", "boss", 1428, 136, 55, 40, 5618, 11236, "fire");
+# ==============================================================================
+#  THE WORLD OF LUMERIA: a 36 x 24 blueprint of regions, grown into a 144 x 96 tile map
+# ==============================================================================
+$MW = 36; $MH = 24; $WW = 144; $WH = 96;
+$MACRO = []; $WORLD = []; $WZONE = [];
+$LMS = [];          # landmarks: places you can walk into
+
+function hash2 $x, $y { $v = sin($x * 127.1 + $y * 311.7) * 43758.5453; return $v - floor($v); }
+function vnoise $x, $y {    # smooth random hills and valleys between 0 and 1
+    $xi = floor($x); $yi = floor($y); $xf = $x - $xi; $yf = $y - $yi;
+    $u = $xf * $xf * (3 - 2 * $xf); $v = $yf * $yf * (3 - 2 * $yf);
+    $a = hash2($xi, $yi); $b = hash2($xi + 1, $yi); $c = hash2($xi, $yi + 1); $d = hash2($xi + 1, $yi + 1);
+    return ($a + ($b - $a) * $u) + (($c + ($d - $c) * $u) - ($a + ($b - $a) * $u)) * $v;
+}
+
+# a landmark: id, name, blueprint column and row, tile on the map, ground around it, what it is
+function lm $id, $name, $mx, $my, $tile, $ground, $kind {
+    add {id: $id; name: $name; mx: $mx; my: $my; x: ($mx - 1) * 4 + 2; y: ($my - 1) * 4 + 2; tile: $tile; ground: $ground; kind: $kind} to $LMS;
+}
+function lm_of $id { for each $l in $LMS { if $l.id == $id { return $l; } } return nothing; }
+
+lm("pebble",    "Pebblebrook",       8, 20, "V", ".", "town");
+lm("grotto",    "Gloopy Grotto",    12, 18, "C", "h", "dungeon");
+lm("starhaven", "Starhaven",        10, 14, "K", ".", "town");
+lm("merrywood", "Merrywood",         6, 10, "V", ".", "town");
+lm("sherwood",  "Sherwood Keep",     8,  7, "K", ".", "dungeon");
+lm("steelhold", "Steelhold",        12,  6, "V", "h", "town");
+lm("temple",    "Serpent Temple",   14,  4, "Z", ".", "dungeon");
+lm("frogshrine","Frog Shrine",       5, 18, "S", ".", "town");
+lm("dune",      "Dune Bazaar",      24, 12, "V", "s", "town");
+lm("starship",  "Sunken Starship",  29, 13, "Y", "s", "dungeon");
+lm("gearhaven", "Gearhaven",        28, 19, "V", "x", "town");
+lm("lab",       "Time Observatory", 32, 21, "A", "x", "dungeon");
+lm("oasis",     "Oasis Shrine",     22, 16, "S", "s", "town");
+lm("frostfang", "Frostfang",        27,  7, "V", "n", "town");
+lm("gloomskull","Castle Gloomskull",33,  4, "L", "n", "town");
+lm("skullmoon", "Skullmoon Keep",   19,  3, "U", "a", "dungeon");
+lm("hidden",    "Hidden Cave",      14, 22, "C", ".", "dungeon");
+
+# ---------------------------------------------------------------- the blueprint
+function macro_blob $cx, $cy, $rx, $ry, $ch {
+    for each $y from 1 to $MH { for each $x from 1 to $MW {
+        $dx = ($x - $cx) / $rx; $dy = ($y - $cy) / $ry;
+        if $dx * $dx + $dy * $dy <= 1 { $MACRO[$y][$x] = $ch; }
+    } }
+}
+function paint_macro {
+    global $MACRO;
+    $MACRO = for each $y from 1 to $MH give (for each $x from 1 to $MW give "~");
+    macro_blob(9.5, 15, 7, 8.5, ".");      # the western land
+    macro_blob(11, 7, 5, 3.6, ".");
+    macro_blob(28, 14, 7.2, 8.4, "d");     # the eastern land (desert first)
+    macro_blob(29, 6.5, 6, 3.6, "d");
+    macro_blob(11, 6, 4.6, 2.4, "m");      # mountains of the north
+    macro_blob(6, 11, 3.8, 4.2, "f");      # the Greenwood
+    macro_blob(9, 8.5, 2.6, 2, "f");
+    macro_blob(5.5, 19, 3, 3, "b");        # the Soggy Bog
+    macro_blob(12.5, 18.5, 2, 1.8, "h");
+    macro_blob(14.5, 12, 1.5, 2, "h");
+    macro_blob(14, 4.8, 1.7, 1.6, "f");    # jungle around the Serpent Temple
+    macro_blob(28.5, 6.2, 5.3, 3.2, "n");  # frozen north-east
+    macro_blob(29, 19, 6, 3.4, "x");       # the Scraplands
+    macro_blob(26, 10, 3.2, 1.2, "m");     # a mountain wall between desert and snow
+    macro_blob(32, 10, 2, 1.2, "h");
+    macro_blob(33.5, 13, 1.8, 2, "f");     # a green patch in the east
+    macro_blob(23.5, 18.5, 1.6, 1.6, "f");
+    macro_blob(19, 3, 2.2, 1.3, "a");      # the floating rock of Skullmoon
+}
+
+# ---------------------------------------------------------------- growing it into tiles
+function put_tile $x, $y, $ch {
+    if $x < 1 or $y < 1 or $x > $WW or $y > $WH { return nothing; }
+    $WORLD[$y] = slice($WORLD[$y], 1, $x - 1) + $ch + slice($WORLD[$y], $x + 1, $WW);
+}
+function world_tile $x, $y {
+    if $x < 1 or $y < 1 or $x > $WW or $y > $WH { return "~"; }
+    return $WORLD[$y][$x];
+}
+function carve_road $x1, $y1, $x2, $y2 {
+    $x = $x1; $y = $y1;
+    while $x != $x2 or $y != $y2 {
+        $dx = $x2 - $x; $dy = $y2 - $y;
+        $sx = abs($dx) >= abs($dy);
+        if random(1, 100) <= 22 { $sx = not $sx; }
+        if $sx and $dx == 0 { $sx = false; }
+        if not $sx and $dy == 0 { $sx = true; }
+        if $sx { $x += sign($dx); } else { $y += sign($dy); }
+        $t = world_tile($x, $y);
+        if $t == "~" { put_tile($x, $y, "="); }
+        else if not contains("VKCDSGYAZLU", $t) { put_tile($x, $y, "r"); }
+    }
+}
+function gen_world {
+    global $WORLD, $WZONE;
+    random_seed(1977);
+    paint_macro();
+    $rows = []; $zrows = [];
+    for each $ty from 1 to $WH {
+        $line = ""; $zl = "";
+        for each $tx from 1 to $WW {
+            $wx = $tx + 6 * (vnoise($tx * 0.09, $ty * 0.09) - 0.5);
+            $wy = $ty + 6 * (vnoise($tx * 0.09 + 31.7, $ty * 0.09 + 17.3) - 0.5);
+            $b = $MACRO[clamp(floor(($wy - 1) / 4) + 1, 1, $MH)][clamp(floor(($wx - 1) / 4) + 1, 1, $MW)];
+            $n = vnoise($tx * 0.33, $ty * 0.33);
+            $c = "a";
+            if $b == "~" { $c = "~"; }
+            else if $b == "." { $c = if $n > 0.8 then "f" else if $n < 0.08 then "*" else "."; }
+            else if $b == "f" { $c = if $n > 0.78 then "T" else if $n < 0.2 then "." else "f"; }
+            else if $b == "h" { $c = if $n > 0.82 then "f" else "h"; }
+            else if $b == "m" { $c = if $n > 0.36 then "^" else "h"; }
+            else if $b == "d" { $c = if $n > 0.9 then "c" else "s"; }
+            else if $b == "b" { $c = if $n > 0.86 then "T" else if $n < 0.2 then "." else "b"; }
+            else if $b == "n" { $c = if $n > 0.8 then "p" else "n"; }
+            else if $b == "x" { $c = if $n > 0.93 then "a" else "x"; }
+            $line += $c; $zl += $b;
+        }
+        add $line to $rows; add $zl to $zrows;
+    }
+    # beaches: plains, forest and hills that touch the water become sand
+    $WORLD = [];
+    for each $ty from 1 to $WH {
+        $line = "";
+        for each $tx from 1 to $WW {
+            $c = $rows[$ty][$tx];
+            if contains(".*fh", $c) {
+                $wet = ($ty > 1 and $rows[$ty - 1][$tx] == "~") or ($ty < $WH and $rows[$ty + 1][$tx] == "~")
+                    or ($tx > 1 and $rows[$ty][$tx - 1] == "~") or ($tx < $WW and $rows[$ty][$tx + 1] == "~");
+                if $wet { $c = "s"; }
+            }
+            $line += $c;
+        }
+        add $line to $WORLD;
+    }
+    $WZONE = $zrows;
+    # the places: a cleared patch of ground, then the tile itself
+    for each $l in $LMS {
+        for each $dy from -2 to 2 { for each $dx from -2 to 2 {
+            if $dx * $dx + $dy * $dy <= 5 { put_tile($l.x + $dx, $l.y + $dy, $l.ground); }
+        } }
+    }
+    for each $pair in [["pebble", "starhaven"], ["starhaven", "grotto"], ["starhaven", "merrywood"], ["merrywood", "sherwood"], ["starhaven", "steelhold"],
+                       ["steelhold", "temple"], ["pebble", "frogshrine"], ["dune", "starship"], ["dune", "gearhaven"], ["gearhaven", "lab"], ["dune", "frostfang"],
+                       ["frostfang", "gloomskull"], ["dune", "oasis"], ["pebble", "hidden"]] {
+        $a = lm_of($pair[1]); $b = lm_of($pair[2]);
+        carve_road($a.x, $a.y, $b.x, $b.y);
+    }
+    for each $l in $LMS { put_tile($l.x, $l.y, $l.tile); }
+    # a storm around the floating rock of Skullmoon: boats cannot pass, but a flying ship can
+    $sk = lm_of("skullmoon");
+    for each $ty from 1 to $WH { for each $tx from 1 to $WW {
+        $dx = $tx - $sk.x; $dy = ($ty - $sk.y) * 1.4;
+        if $dx * $dx + $dy * $dy <= 260 and $WORLD[$ty][$tx] == "~" { put_tile($tx, $ty, "%"); }
+    } }
+    for each $ty from 1 to $WH { for each $tx from 1 to $WW {   # nothing the boat can reach may touch the rock itself
+        if abs($tx - $sk.x) <= 24 and abs($ty - $sk.y) <= 16 and $WORLD[$ty][$tx] == "a" {
+            for each $d in [[1, 0], [-1, 0], [0, 1], [0, -1]] { if world_tile($tx + $d[1], $ty + $d[2]) == "~" { put_tile($tx + $d[1], $ty + $d[2], "%"); } }
+        }
+    } }
+    build_ocean();
+    random_seed(floor(milliseconds()) + timestamp());
+}
+# which sea tiles are part of the one great ocean (a skiff must never be left in a pond it cannot sail out of)
+$OCEAN = {};
+function build_ocean {
+    global $OCEAN;
+    $OCEAN = {"1,1": true}; $q = [[1, 1]]; $i = 1;
+    while $i <= length($q) {
+        $p = $q[$i]; $i += 1;
+        for each $d in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+            $nx = $p[1] + $d[1]; $ny = $p[2] + $d[2]; $k = $nx + "," + $ny;
+            if $nx >= 1 and $ny >= 1 and $nx <= $WW and $ny <= $WH and $WORLD[$ny][$nx] == "~" and not contains($OCEAN, $k) { $OCEAN[$k] = true; add [$nx, $ny] to $q; }
+        }
+    }
+}
+# the nearest sea tile to a place (where the skiff is waiting)
+function sea_near $x, $y {
+    for each $r from 1 to 90 {
+        for each $dy from -$r to $r { for each $dx from -$r to $r {
+            if max(abs($dx), abs($dy)) == $r and world_tile($x + $dx, $y + $dy) == "~" { return [$x + $dx, $y + $dy]; }
+        } }
+    }
+    return [$x, $y];
+}
+$ZONE_NAMES = {"~": "sea"; ".": "plains"; "f": "forest"; "h": "plains"; "m": "mount"; "d": "desert"; "b": "swamp"; "n": "snow"; "x": "scrap"; "a": "fort"};
+function zone_at $x, $y { return get_or($ZONE_NAMES, $WZONE[clamp($y, 1, $WH)][clamp($x, 1, $WW)], "plains"); }
+# ==============================================================================
+#  AREAS: builders for towns, rooms and dungeons
+#  An area is a dictionary: id, name, kind (town / interior / dungeon), w, h, rows (text), start [x, y], npcs, doors, objs
+# ==============================================================================
+$GRID = []; $AREAS = {}; $FLOORS = {}; $DUN = {};
+
+function g_new $w, $h, $fill { global $GRID; $GRID = for each $y from 1 to $h give (for each $x from 1 to $w give $fill); }
+function g_set $x, $y, $ch { if $y >= 1 and $y <= length($GRID) and $x >= 1 and $x <= length($GRID[1]) { $GRID[$y][$x] = $ch; } }
+function g_rect $x, $y, $w, $h, $ch { for each $j from $y to $y + $h - 1 by 1 { for each $i from $x to $x + $w - 1 by 1 { g_set($i, $j, $ch); } } }
+function g_at $x, $y { return $GRID[$y][$x]; }
+function g_border $ch { $w = length($GRID[1]); $h = length($GRID); g_rect(1, 1, $w, 1, $ch); g_rect(1, $h, $w, 1, $ch); g_rect(1, 1, 1, $h, $ch); g_rect($w, 1, 1, $h, $ch); }
+function g_house $x, $y, $w, $roof, $off {     # two rows of roof, a row of wall with one door
+    g_rect($x, $y, $w, 2, $roof);
+    for each $i from 0 to $w - 1 by 1 { g_set($x + $i, $y + 2, if $i % 2 == 0 then "w" else "W"); }
+    g_set($x + $off, $y + 2, "O");
+    return [$x + $off, $y + 2];
+}
+# scatters a tile on open ground only (never next to a path or a building), so nothing gets blocked
+function g_scatter $ch, $n, $seed {
+    random_seed($seed);
+    $w = length($GRID[1]); $h = length($GRID);
+    $placed = 0; $tries = 0;
+    while $placed < $n and $tries < $n * 20 {
+        $tries += 1;
+        $x = random(2, $w - 1); $y = random(2, $h - 1);
+        $clear = true;
+        for each $dy from -1 to 1 { for each $dx from -1 to 1 { if g_at($x + $dx, $y + $dy) != "." and g_at($x + $dx, $y + $dy) != "n" and g_at($x + $dx, $y + $dy) != "s" { $clear = false; } } }
+        if $clear { g_set($x, $y, $ch); $placed += 1; }
+    }
+}
+function finish_area $id, $name, $kind, $start {
+    $rows = for each $r in $GRID give join($r, "");
+    $AREAS[$id] = {id: $id; name: $name; kind: $kind; w: length($rows[1]); h: length($rows); rows: $rows; start: $start; npcs: []; doors: {}; objs: {}; zone: ""; dark: false};
+}
+# people. opt keys: special (a story handler), move (wanders), min / max (only seen from / until this story stage), face
+function mk_npc $id, $x, $y, $look, $name, $lines, $opt = {} {
+    return {id: $id; name: $name; x: $x; y: $y; look: $look; lines: $lines; special: get_or($opt, "special", ""); move: get_or($opt, "move", false);
+            min: get_or($opt, "min", 0); max: get_or($opt, "max", 99); face: get_or($opt, "face", "down")};
+}
+function npc $area, $id, $x, $y, $look, $name, $lines, $opt = {} {
+    $r = $AREAS[$area].rows;
+    if is_solid($r[$y][$x]) { $AREAS[$area].rows[$y] = slice($r[$y], 1, $x - 1) + $r[2][2] + slice($r[$y], $x + 1, length($r[$y])); }   # a decorative tree is never left on top of a person
+    add mk_npc($id, $x, $y, $look, $name, $lines, $opt) to $AREAS[$area].npcs;
+}
+# a door in a town: type shop / inn / house / vault / den / cantina / casino / arena / throne. extra keys: stock, price, npcs, chest, w, h
+function door $area, $x, $y, $type, $name, $extra = {} {
+    $AREAS[$area].doors[$x + "," + $y] = merge({type: $type; name: $name; key: $area + ":" + $x + "," + $y; npcs: []}, $extra);
+}
+function obj $area, $x, $y, $o { $AREAS[$area].objs[$x + "," + $y] = $o; }
+
+# ---------------------------------------------------------------- the insides of buildings
+function build_interior $d {
+    $t = $d.type;
+    $w = 11; $h = 8; $ex = 6;
+    if $t == "shop" or $t == "inn" { $w = 13; $ex = 7; }
+    else if $t == "throne" { $w = 17; $h = 12; $ex = 9; }
+    else if $t == "cantina" or $t == "casino" or $t == "arena" or $t == "den" { $w = 17; $h = 10; $ex = 9; }
+    $w = get_or($d, "w", $w); $h = get_or($d, "h", $h); $ex = get_or($d, "ex", $ex);
+    g_new($w, $h, if $t == "throne" then "_" else "-");
+    g_border("#");
+    g_set($ex, $h, "E");
+    $npcs = [];
+    $objs = {};
+    if $t == "shop" or $t == "inn" {
+        g_rect(2, 2, $w - 2, 1, if $t == "shop" then "H" else "B");
+        if $t == "inn" { g_rect(2, 2, $w - 2, 1, "-"); for each $bx in [2, 4, 10, 12] { g_set($bx, 2, "B"); } }
+        g_rect(3, 4, $w - 4, 1, "$");
+        g_set(2, 6, "o"); g_set($w - 1, 6, "o");
+        $kp = mk_npc("keeper", 7, 3, if $t == "shop" then "merchant" else "woman", $d.name, [], {special: $t});
+        $kp.stock = get_or($d, "stock", []); $kp.price = get_or($d, "price", 10);
+        add $kp to $npcs;
+    } else if $t == "throne" {
+        g_rect(9, 2, 1, 10, "+"); g_rect(8, 2, 3, 1, "+");
+        g_set(9, 2, "&");
+        for each $p in [[4, 4], [14, 4], [4, 8], [14, 8]] { g_set($p[1], $p[2], "I"); }
+        g_set(4, 1, "!"); g_set(14, 1, "!");
+    } else if $t == "vault" {
+        g_rect(2, 4, $w - 2, 1, "#"); g_set(6, 4, "J");
+        g_set(6, 2, "X");
+        $objs["6,2"] = {kind: "chest"; loot: get_or($d, "loot", "$100")};
+        g_set(3, 2, "o"); g_set(9, 2, "o");
+    } else if $t == "cantina" or $t == "casino" {
+        for each $p in [[3, 4], [4, 4], [3, 7], [4, 7], [13, 4], [14, 4], [13, 7], [14, 7]] { g_set($p[1], $p[2], "t"); }
+        g_rect(2, 2, 13, 1, "$");
+        g_set(2, 3, "o"); g_set(16, 3, "o");
+    } else if $t == "arena" {
+        g_rect(2, 2, 15, 1, "H");
+        g_set(5, 5, "o"); g_set(13, 5, "o");
+    } else if $t == "den" {
+        g_rect(2, 2, 15, 1, "H");
+        g_set(8, 4, "t"); g_set(9, 4, "t"); g_set(10, 4, "t");
+        g_set(3, 6, "B"); g_set(15, 6, "B");
+    } else {   # an ordinary home
+        g_set(2, 2, "B"); g_set(3, 2, "B"); g_set(8, 2, "t"); g_set(9, 2, "t"); g_set(2, 6, "o"); g_set($w - 1, 5, "o");
+    }
+    for each $f in get_or($d, "furn", []) { g_set($f[1], $f[2], $f[3]); }
+    return {id: "in:" + $d.key; name: $d.name; kind: "interior"; w: $w; h: $h; rows: (for each $r in $GRID give join($r, "")); start: [$ex, $h - 1];
+            npcs: $npcs + $d.npcs; doors: {}; objs: merge($objs, get_or($d, "objs", {})); zone: ""; dark: false; inn_of: $d.type == "inn"};
+}
+
+# ---------------------------------------------------------------- dungeons (made from a seed, so they are always the same)
+# dungeon(id, name, theme, floors, width, height, rooms, zone, seed, bosses {floor: monster}, loot per floor, the place on the big map it leaves to)
+function dungeon $id, $name, $theme, $floors, $w, $h, $rooms, $zone, $seed, $bosses, $loot, $exit {
+    $DUN[$id] = {id: $id; name: $name; theme: $theme; floors: $floors; w: $w; h: $h; rooms: $rooms; zone: $zone; seed: $seed; bosses: $bosses; loot: $loot; exit: $exit};
+}
+function theme_of $name { for each $t in $THEMES { if $t.name == $name { return $t; } } return $THEMES[1]; }
+function floor_key $id, $f { return $id + "#" + $f; }
+
+function gen_floor $d, $f {
+    $key = floor_key($d.id, $f);
+    if get_or($FLOORS, $key, nothing) != nothing { return $FLOORS[$key]; }
+    $th = theme_of($d.theme);
+    random_seed($d.seed * 10 + $f);
+    $w = $d.w; $h = $d.h;
+    g_new($w, $h, $th.wall);
+    $rooms = [];
+    $tries = 0;
+    while length($rooms) < $d.rooms and $tries < 300 {
+        $tries += 1;
+        $rw = random(5, 9); $rh = random(4, 6);
+        $rx = random(2, $w - $rw - 1); $ry = random(2, $h - $rh - 1);
+        $ok = true;
+        for each $r in $rooms {
+            if $rx < $r.x + $r.w + 2 and $rx + $rw + 2 > $r.x and $ry < $r.y + $r.h + 2 and $ry + $rh + 2 > $r.y { $ok = false; }
+        }
+        if $ok {
+            add {x: $rx; y: $ry; w: $rw; h: $rh; cx: $rx + floor($rw / 2); cy: $ry + floor($rh / 2)} to $rooms;
+            g_rect($rx, $ry, $rw, $rh, $th.floor);
+        }
+    }
+    for each $i from 2 to length($rooms) by 1 {
+        $a = $rooms[$i - 1]; $b = $rooms[$i];
+        for each $x from min($a.cx, $b.cx) to max($a.cx, $b.cx) by 1 { g_set($x, $a.cy, $th.floor); }
+        for each $y from min($a.cy, $b.cy) to max($a.cy, $b.cy) by 1 { g_set($b.cx, $y, $th.floor); }
+    }
+    $first = $rooms[1]; $last = $rooms[length($rooms)];
+    g_set($first.cx, $first.cy, "<");
+    $objs = {};
+    $isLast = $f == $d.floors;
+    $down = [$last.cx, $last.cy];
+    if $isLast and (get_or($d.bosses, text($f), "") != "" or $d.id == "lab") { g_set($last.cx, $last.cy, "@"); }
+    else if not $isLast { g_set($last.cx, $last.cy, ">"); }
+    $loot = if $f <= length($d.loot) then $d.loot[$f] else [];
+    $k = 0;
+    for each $item in $loot {
+        $k += 1;
+        $r = $rooms[2 + ($k - 1) % max(1, length($rooms) - 2)];
+        $cx = $r.x + 1 + ($k * 3) % max(1, $r.w - 2); $cy = $r.y + 1 + ($k * 5) % max(1, $r.h - 2);
+        if g_at($cx, $cy) == $th.floor { g_set($cx, $cy, "X"); $objs[$cx + "," + $cy] = {kind: "chest"; loot: $item}; }
+    }
+    $rows = for each $row in $GRID give join($row, "");
+    $res = {rows: $rows; w: $w; h: $h; up: [$first.cx, $first.cy]; down: $down; objs: $objs; rooms: length($rooms)};
+    $FLOORS[$key] = $res;
+    random_seed(floor(milliseconds()) + timestamp());
+    return $res;
+}
+# the area for one floor of a dungeon
+function dungeon_area $id, $f {
+    $d = $DUN[$id];
+    $fl = gen_floor($d, $f);
+    return {id: floor_key($id, $f); name: $d.name + " " + $f + "F"; kind: "dungeon"; w: $fl.w; h: $fl.h; rows: $fl.rows; start: [$fl.up[1] + 1, $fl.up[2]];
+            npcs: []; doors: {}; objs: $fl.objs; zone: $d.zone; dark: true; dun: $id; floor: $f};
+}
+# ==============================================================================
+#  TOWNS, CASTLES AND SHRINES  (and the people who live in them)   "<N>" in a line is the hero's name
+# ==============================================================================
+
+# ---------------------------------------------------------------- PEBBLEBROOK (where it all begins)
+g_new(30, 20, ".");
+g_border("T");
+g_rect(15, 20, 2, 1, "E"); g_rect(15, 11, 2, 9, "r"); g_rect(5, 11, 22, 1, "r"); g_rect(15, 9, 2, 2, "r");
+g_rect(12, 4, 8, 5, ":"); g_set(15, 5, "("); g_set(14, 12, "?");
+$d_elder = g_house(4, 3, 5, "R", 2); $d_home = g_house(4, 13, 5, "R", 2); $d_shop = g_house(22, 3, 6, "Q", 2); $d_inn = g_house(22, 13, 6, "Q", 3);
+g_scatter("T", 14, 5); g_scatter("M", 8, 6);
+finish_area("pebble", "PEBBLEBROOK", "town", [15, 19]);
+obj("pebble", 15, 5, {kind: "stone"});
+obj("pebble", 14, 12, {kind: "sign"; text: "WELCOME TO PEBBLEBROOK. Population 31, plus one goat. Please do not feed the stone."});
+door("pebble", $d_elder[1], $d_elder[2], "house", "ELDER'S HOUSE", {npcs: [mk_npc("dot", 5, 4, "woman", "Dot", ["My husband is the village elder. That means he sits near the stone and complains. He's very good at it."])]});
+door("pebble", $d_home[1], $d_home[2], "house", "HOME", {npcs: [mk_npc("pip", 5, 4, "woman", "Aunt Pip", [], {special: "pip"})]});
+door("pebble", $d_shop[1], $d_shop[2], "shop", "PEBBLE GOODS", {stock: ["herb", "holywater", "wood", "cap", "bronze"]});
+door("pebble", $d_inn[1], $d_inn[2], "inn", "THE SLEEPY SLUG", {price: 4});
+npc("pebble", "elder", 13, 6, "elder", "Elder Bramble", [], {special: "pebble_elder"});
+npc("pebble", "tuck", 10, 13, "kid", "Tuck", ["Everybody has tried to pull that sword out of the stone. For 300 years! Even the goat tried.", "The goat got stuck. We're still not sure how."], {move: true});
+npc("pebble", "mabel", 19, 13, "woman", "Mabel", ["My cabbages are the finest in Lumeria. Don't tell the other cabbages."]);
+npc("pebble", "gus", 9, 8, "man", "Farmer Gus", ["Bats stole my hat last night. BATS! Who raises their children to be hat thieves?"], {move: true});
+npc("pebble", "merrin1", 17, 7, "mage", "Merrin", [], {special: "merrin_peb"; min: 1; max: 3});
+
+# ---------------------------------------------------------------- STARHAVEN (the castle and its town)
+g_new(40, 26, ".");
+g_border("T");
+g_rect(19, 26, 3, 1, "E"); g_rect(19, 7, 3, 19, "r"); g_rect(3, 15, 36, 1, "r");
+g_rect(12, 2, 17, 5, "#"); g_rect(13, 2, 15, 1, "I");
+g_set(20, 6, "O"); g_set(18, 6, "!"); g_set(22, 6, "!"); g_set(12, 6, "I"); g_set(28, 6, "I");
+g_rect(18, 11, 5, 3, ":"); g_set(20, 12, "F");
+$d_arms = g_house(4, 8, 6, "R", 2); $d_goods = g_house(30, 8, 6, "Q", 3); $d_tavern = g_house(4, 17, 6, "Q", 2);
+$d_treasury = g_house(31, 17, 5, "R", 2); $d_h1 = g_house(13, 17, 5, "R", 2); $d_h2 = g_house(24, 17, 5, "Q", 2);
+g_scatter("T", 20, 9); g_scatter("M", 12, 10);
+finish_area("starhaven", "STARHAVEN", "town", [20, 25]);
+obj("starhaven", 20, 6, {kind: "door"});
+door("starhaven", 20, 6, "throne", "STARHAVEN CASTLE", {npcs: [
+    mk_npc("king", 9, 3, "king", "King Bartholomew", [], {special: "king"}),
+    mk_npc("jester", 6, 5, "kid", "Jester Bing", ["Why did the knight cross the moat? To get to the other slide! ...The moat was a slide in my first draft."], {move: true}),
+    mk_npc("royalg1", 7, 8, "guard", "Royal Guard", ["I guard the king. The king guards the snacks. It's a system."]),
+    mk_npc("royalg2", 11, 8, "guard", "Royal Guard", ["Princess Zara is a fine fighter. We're not worried. Okay, we are a bit worried."], {min: 2})]});
+door("starhaven", $d_arms[1], $d_arms[2], "shop", "ARMS AND ARMOUR", {stock: ["bronze", "iron", "steel", "leather", "chain", "wood", "ironshield", "cap", "ironhelm"]});
+door("starhaven", $d_goods[1], $d_goods[2], "shop", "STAR GOODS", {stock: ["herb", "tonic", "manadrop", "holywater", "feather", "brasskey", "lantern"]});
+door("starhaven", $d_tavern[1], $d_tavern[2], "inn", "THE TWINKLING TAVERN", {price: 12});
+door("starhaven", $d_treasury[1], $d_treasury[2], "vault", "ROYAL TREASURY (LOCKED)", {loot: "$400"; npcs: [mk_npc("tg", 4, 6, "guard", "Treasury Guard", ["The vault is locked. The King lost the key in 1987. It might be a Brass Key from a shop. I'm just saying."])]});
+door("starhaven", $d_h1[1], $d_h1[2], "house", "A COSY HOUSE", {npcs: [mk_npc("oldman", 5, 4, "elder", "Old Wendell", ["The Moon broke into pieces a thousand years ago. My grandpa saw it. He said it was 'loud'."])]});
+door("starhaven", $d_h2[1], $d_h2[2], "house", "A TIDY HOUSE", {npcs: [mk_npc("lass", 5, 4, "woman", "Lena", ["I want to be a hero when I grow up. Then I realised heroes have to carry their own luggage."])]});
+npc("starhaven", "g1", 19, 7, "guard", "Gate Guard", ["Halt! Who goes... oh. You're the sword kid. Carry on."]);
+npc("starhaven", "g2", 21, 7, "guard", "Gate Guard", ["The King is in the castle. He's the one with the crown. And the snacks."]);
+npc("starhaven", "sh1", 8, 13, "man", "Trader Odo", ["Prices are fixed. I fixed them. Upward."], {move: true});
+npc("starhaven", "sh2", 27, 13, "kid", "Pim", ["I'm going to be a knight! My sword is a stick. My horse is also a stick."], {move: true});
+npc("starhaven", "sh3", 24, 21, "woman", "Cook Berta", ["The castle kitchen made a pie the size of a wagon. It was a mistake. A tasty mistake."]);
+npc("starhaven", "sh4", 16, 22, "sailor", "Old Salty", ["Aye, a skiff will take ye over the water. Pity nobody sells one."], {min: 3; max: 4});
+npc("starhaven", "sh5", 16, 22, "sailor", "Old Salty", ["Ye have a skiff! Follow the coast north to the barbarians, or east to the sands. Mind the storm in the north, though."], {min: 5});
+npc("starhaven", "sh6", 33, 22, "mage", "Wizard Zibb", ["Four shards, plus a fifth that nobody can find, because it is in the past. Time travel: it is a lot of paperwork."], {min: 2});
+
+# ---------------------------------------------------------------- MERRYWOOD (outlaws in the trees)
+g_new(30, 22, ".");
+g_border("T");
+g_rect(14, 22, 2, 1, "E"); g_rect(14, 8, 2, 14, "r"); g_rect(4, 13, 23, 1, "r");
+$m_den = g_house(12, 4, 7, "Q", 3); $m_shop = g_house(4, 9, 5, "Q", 2); $m_inn = g_house(22, 9, 5, "Q", 2); $m_h1 = g_house(5, 16, 4, "R", 1); $m_h2 = g_house(21, 16, 5, "R", 2);
+g_rect(12, 17, 7, 1, "|"); g_set(10, 17, "|");
+g_scatter("T", 36, 21); g_scatter("f", 14, 22);
+finish_area("merrywood", "MERRYWOOD", "town", [15, 21]);
+door("merrywood", $m_den[1], $m_den[2], "den", "ROOK'S DEN", {npcs: [mk_npc("rook", 9, 3, "outlaw", "Rook Starfinder", [], {special: "rook"}), mk_npc("merry1", 4, 7, "outlaw", "Little Jonn", ["Rook says stealing from the rich is fine. I asked about stealing from the poor. He took my lunch."])]});
+door("merrywood", $m_shop[1], $m_shop[2], "shop", "OUTLAW OUTFITTERS", {stock: ["leather", "iron", "chain", "ironhelm", "ironshield", "herb", "tonic", "feather"]});
+door("merrywood", $m_inn[1], $m_inn[2], "inn", "THE BARREL AND BOW", {price: 18});
+door("merrywood", $m_h1[1], $m_h1[2], "house", "A TREE HUT", {npcs: [mk_npc("m1", 5, 4, "woman", "Marian", ["The Sheriff taxes our acorns. ACORNS. Rook says it's time to take a stand. Or at least an acorn."])]});
+door("merrywood", $m_h2[1], $m_h2[2], "house", "A COSY HUT", {npcs: [mk_npc("m2", 5, 4, "man", "Friar Tuckles", ["I would heal you with prayers, but this soup works better."])]});
+npc("merrywood", "arch", 17, 19, "outlaw", "Archery Master", [], {special: "archery"});
+npc("merrywood", "mw1", 9, 15, "outlaw", "Outlaw Lookout", ["Shh! I'm hiding! ...in plain sight. It's an advanced technique."], {move: true});
+npc("merrywood", "mw2", 22, 14, "kid", "Robin Junior", ["When I grow up I'll steal from the rich AND the slightly-well-off."], {move: true});
+npc("merrywood", "mw3", 19, 6, "man", "Bard Alan", ["I wrote a ballad about Rook! It has forty verses. He asked me to stop at verse two."]);
+
+# ---------------------------------------------------------------- STEELHOLD (barbarians who say 'CRUSH')
+g_new(32, 22, ":");
+g_border("#");
+g_rect(16, 22, 2, 1, "E"); g_rect(16, 8, 2, 14, "r");
+$s_arena = g_house(10, 3, 12, "R", 5); $s_arms = g_house(3, 10, 6, "R", 2); $s_mead = g_house(24, 10, 6, "R", 3); $s_h1 = g_house(4, 16, 5, "R", 2); $s_h2 = g_house(23, 16, 5, "R", 2);
+g_scatter("T", 6, 31);
+finish_area("steelhold", "STEELHOLD", "town", [16, 21]);
+door("steelhold", $s_arena[1], $s_arena[2], "arena", "THE GRAND ARENA", {npcs: [mk_npc("arenam", 9, 4, "barbarian", "Arena Master Brak", [], {special: "arena"}), mk_npc("fan", 4, 7, "barbarian", "Excited Fan", ["Last year a guy fought a monster with his BARE HANDS. He's resting now. In a lot of beds."])]});
+door("steelhold", $s_arms[1], $s_arms[2], "shop", "IRON BEARD ARMS", {stock: ["steel", "great", "plate", "knight", "steelhelm", "furs", "tonic"]});
+door("steelhold", $s_mead[1], $s_mead[2], "inn", "THE MEAD HALL", {price: 30});
+door("steelhold", $s_h1[1], $s_h1[2], "house", "A LONGHOUSE", {npcs: [mk_npc("sb1", 5, 4, "barbarian", "Grenda", ["What is best in life? Soup. And crushing. In that order. Mostly soup."])]});
+door("steelhold", $s_h2[1], $s_h2[2], "house", "A LONGHOUSE", {npcs: [mk_npc("sb2", 5, 4, "elder", "Old Skarn", ["The Serpent Temple lies north by the sea. Gorgoth the snake priest lives there. He hisses a lot. Rude."])]});
+npc("steelhold", "gorn", 12, 13, "barbarian", "Gorn the Unwashed", [], {special: "gorn"; move: true});
+npc("steelhold", "sb3", 20, 13, "barbarian", "Ulf", ["I once wrestled a bear. We're friends now. He still owes me money."]);
+npc("steelhold", "sb4", 8, 8, "woman", "Sigrid", ["No hugs before the third bowl of stew. Those are the rules."], {move: true});
+
+# ---------------------------------------------------------------- DUNE BAZAAR (a wretched hive of scum and gravy)
+g_new(34, 22, "s");
+g_border("#");
+g_rect(17, 22, 2, 1, "E"); g_rect(17, 8, 2, 14, "r"); g_rect(4, 12, 27, 1, "r");
+$z_cantina = g_house(5, 4, 8, "R", 3); $z_casino = g_house(21, 4, 8, "Q", 3); $z_droid = g_house(4, 14, 6, "Q", 2); $z_inn = g_house(24, 14, 6, "R", 2); $z_h1 = g_house(14, 16, 5, "R", 2);
+g_set(17, 10, "F");
+g_scatter("c", 8, 41);
+finish_area("dune", "DUNE BAZAAR", "town", [17, 21]);
+door("dune", $z_cantina[1], $z_cantina[2], "cantina", "THE WRETCHED HIVE CANTINA", {npcs: [
+    mk_npc("bart", 8, 3, "robot", "Bartender Wuggo", ["No droids served here. ...Oh, you're a human. Nobody cares about those. What'll it be?"]),
+    mk_npc("alien1", 6, 6, "mage", "Zorp (Three-Eyed)", ["The old starship in the dunes crashed ages ago. It still has a general in it. A grumpy one."]),
+    mk_npc("alien2", 11, 6, "nomad", "Skiv the Smuggler", ["I shot first. I always shoot first. It's a whole thing."]),
+    mk_npc("alien3", 13, 3, "ghost", "Band Member", ["Dee-doo-bee-doo-doo! ...We only know one song. It's this one."])]});
+door("dune", $z_casino[1], $z_casino[2], "casino", "LUCKY WOMP CASINO", {npcs: [
+    mk_npc("slotm", 8, 3, "robot", "Slot-O-Matic 3000", [], {special: "slots"}),
+    mk_npc("gamb", 5, 6, "merchant", "High Roller", ["I lost everything on the slots. Then I lost the slots. Then I lost count."])]});
+door("dune", $z_droid[1], $z_droid[2], "shop", "DROID-O-MART", {stock: ["tonic", "manadrop", "manadew", "elixir", "feather", "holywater", "furs"]});
+door("dune", $z_inn[1], $z_inn[2], "inn", "THE SLEEPY SARLACC", {price: 40});
+door("dune", $z_h1[1], $z_h1[2], "house", "A SANDY HOME", {npcs: [mk_npc("z1", 5, 4, "nomad", "Hassa", ["The dunes shift every night. My house is in a different place every morning. It's like moving without the boxes."])]});
+npc("dune", "z2", 9, 8, "robot", "Droid R-0-B", ["I am fluent in over six million forms of communication. 'Beep' is my favourite."], {move: true});
+npc("dune", "z3", 24, 9, "nomad", "Sand Merchant", ["Water! Water for sale! One gold a sip! ...it's a lot cheaper if you dig."]);
+npc("dune", "z4", 14, 13, "kid", "Little Yara", ["I want a pet sandworm. Mom says no. Dad says 'what is a sandworm'."], {move: true});
+npc("dune", "z5", 28, 18, "scholar", "Dr. Quill", ["The Time Observatory in the scrap lands has a gate to the Age of Legends. Four shards wake it up. Supposedly."], {min: 3});
+
+# ---------------------------------------------------------------- GEARHAVEN (a town built from other towns' parts)
+g_new(30, 20, "_");
+g_border("#");
+g_rect(15, 20, 2, 1, "E"); g_rect(15, 8, 2, 12, "x"); g_rect(4, 10, 23, 1, "x");
+$g_shop = g_house(4, 4, 6, "Q", 2); $g_inn = g_house(21, 4, 6, "Q", 3); $g_lib = g_house(12, 12, 6, "Q", 3); $g_h1 = g_house(4, 13, 5, "Q", 2);
+finish_area("gearhaven", "GEARHAVEN", "town", [15, 19]);
+door("gearhaven", $g_shop[1], $g_shop[2], "shop", "CHROME ARMOURY", {stock: ["plasma", "photon", "solar", "starhelm", "elixir", "manadew", "nectar"]});
+door("gearhaven", $g_inn[1], $g_inn[2], "inn", "RECHARGE STATION", {price: 55});
+door("gearhaven", $g_lib[1], $g_lib[2], "house", "THE CLOCKWORK LIBRARY", {npcs: [mk_npc("prof", 5, 4, "scholar", "Professor Cogsworth", [], {special: "prof"}), mk_npc("beep", 8, 5, "robot", "Beep", ["Beep. (Translation: the professor has been talking for four hours. Please help.)"])]});
+door("gearhaven", $g_h1[1], $g_h1[2], "house", "A TIDY WORKSHOP", {npcs: [mk_npc("g1", 5, 4, "robot", "Gizmo", ["I was built to make toast. I have dreams. Larger toast dreams."])]});
+npc("gearhaven", "g2", 10, 13, "robot", "Cleaning Bot", ["I clean. I sweep. I find things. Last week I found a sock. It was the best day of my life."], {move: true});
+npc("gearhaven", "g3", 24, 12, "man", "Mechanic Dalt", ["The Observatory to the south-east has a gate to the PAST. Don't touch anything. Especially not the big shiny button."]);
+npc("gearhaven", "g4", 20, 15, "kid", "Spark", ["I'm building a robot dog. So far it's a robot. And it's ... a dog's hat."], {move: true});
+
+# ---------------------------------------------------------------- FROSTFANG
+g_new(28, 18, "n");
+g_border("p");
+g_rect(14, 18, 2, 1, "E"); g_rect(14, 8, 2, 10, "r"); g_rect(4, 9, 20, 1, "r");
+$f_shop = g_house(4, 3, 6, "R", 2); $f_inn = g_house(18, 3, 6, "R", 3); $f_h1 = g_house(4, 12, 5, "R", 2); $f_h2 = g_house(19, 12, 5, "R", 2);
+g_scatter("p", 14, 51);
+finish_area("frostfang", "FROSTFANG", "town", [14, 17]);
+door("frostfang", $f_shop[1], $f_shop[2], "shop", "THE WARM MITTEN", {stock: ["elixir", "manadew", "nectar", "solar", "starhelm", "photon", "feather"]});
+door("frostfang", $f_inn[1], $f_inn[2], "inn", "THE FROZEN FLAGON", {price: 70});
+door("frostfang", $f_h1[1], $f_h1[2], "house", "A SNUG CABIN", {npcs: [mk_npc("f1", 5, 4, "elder", "Granny Frost", ["Castle Gloomskull is to the north-east. The Sorceress there can fix the Moonblade, if you have all five shards. Bring biscuits."])]});
+door("frostfang", $f_h2[1], $f_h2[2], "house", "A SNUG CABIN", {npcs: [mk_npc("f2", 5, 4, "man", "Fisher Nils", ["I fish through the ice. I've caught three boots and a very surprised penguin."])]});
+npc("frostfang", "f3", 10, 12, "kid", "Snowball", ["My snowman has a name. It's Steve. Steve has a bad attitude."], {move: true});
+npc("frostfang", "f4", 24, 8, "guard", "Frost Guard", ["Cold? Never. I'm just standing very, very still."]);
+
+# ---------------------------------------------------------------- CASTLE GLOOMSKULL
+g_new(22, 16, "_");
+g_border("#");
+g_rect(11, 3, 1, 13, "+"); g_rect(10, 3, 3, 1, "+"); g_set(11, 2, "&");
+for each $p in [[5, 5], [17, 5], [5, 10], [17, 10]] { g_set($p[1], $p[2], "I"); }
+g_set(5, 1, "!"); g_set(17, 1, "!"); g_set(11, 16, "E");
+finish_area("gloomskull", "CASTLE GLOOMSKULL", "town", [11, 15]);
+npc("gloomskull", "aurora", 11, 4, "sorceress", "Sorceress Aurora", [], {special: "aurora"});
+npc("gloomskull", "gl1", 7, 8, "guard", "Skull Guard", ["Yes, the castle is shaped like a skull. No, we don't know why. The architect left in a hurry."]);
+npc("gloomskull", "gl2", 15, 8, "mage", "Apprentice Wix", ["Aurora can turn a dull hilt into a legendary blade. I tried to turn a spoon into a sword. It's still a spoon, but angrier."]);
+
+# ---------------------------------------------------------------- FROG SHRINE and OASIS SHRINE (small places)
+g_new(16, 11, ".");
+g_border("T");
+g_rect(8, 11, 2, 1, "E"); g_rect(5, 3, 6, 4, "~"); g_set(7, 9, "X");
+g_scatter("T", 8, 61); g_scatter("M", 6, 62);
+finish_area("frogshrine", "FROG SHRINE", "town", [8, 10]);
+obj("frogshrine", 7, 9, {kind: "chest"; loot: "manadew"});
+npc("frogshrine", "hop", 8, 8, "frog", "Sir Hopsalot", [], {special: "hop"});
+g_new(16, 11, "s");
+g_border("#");
+g_set(8, 11, "E"); g_rect(7, 4, 3, 3, "~"); g_set(8, 5, "F"); g_set(12, 8, "X");
+g_scatter("c", 4, 63);
+finish_area("oasis", "OASIS SHRINE", "town", [8, 10]);
+obj("oasis", 12, 8, {kind: "chest"; loot: "manadew"});
+npc("oasis", "merrin2", 5, 7, "mage", "Merrin", [], {special: "merrin_oasis"; min: 4});
+npc("oasis", "o1", 11, 4, "nomad", "Camel Whisperer", ["The camel says 'spit'. That's the whole conversation. It's very deep."]);
+
+# ---------------------------------------------------------------- THE AGE OF LEGENDS (a thousand years ago)
+g_new(30, 20, ".");
+g_border("T");
+g_rect(8, 2, 14, 5, "#"); g_rect(9, 2, 12, 1, "I"); g_set(15, 6, "O"); g_set(13, 6, "!"); g_set(17, 6, "!");
+g_rect(15, 7, 1, 9, "r"); g_rect(17, 11, 10, 7, "~"); g_rect(16, 13, 3, 1, "=");
+g_set(15, 18, "@"); g_set(15, 19, "E");
+g_scatter("T", 10, 71); g_scatter("M", 8, 72);
+finish_area("past", "THE AGE OF LEGENDS", "town", [15, 17]);
+obj("past", 15, 6, {kind: "wyrmdoor"});
+obj("past", 15, 18, {kind: "gate"});
+npc("past", "percival", 13, 9, "knight", "Sir Percival", [], {special: "percival"});
+npc("past", "yMerrin", 17, 9, "kid", "Young Merrin", ["I'm Merrin! I'm very young and my beard is still a rumour. ...Wait, have we met? You look like a very old friend."]);
+npc("past", "lady", 18, 13, "sorceress", "Lady of the Lake", [], {special: "lady"});
+
+# ---------------------------------------------------------------- DUNGEONS
+dungeon("grotto",   "GLOOPY GROTTO",   "cave",     3, 36, 24, 6, "grotto",   11, {"3": "gloopzilla"}, [[], ["herb", "$40"], ["tonic", "$60", "lantern"], ["$80"]], "grotto");
+dungeon("sherwood", "SHERWOOD KEEP",   "keep",     3, 38, 26, 7, "keep",     23, {"3": "skrag"},      [["herb", "$70", "tonic"], ["ironhelm", "$110"], ["$120", "tonic"]], "sherwood");
+dungeon("temple",   "SERPENT TEMPLE",  "temple",   3, 40, 26, 7, "temple",   37, {"3": "gorgoth"},    [["tonic", "manadrop"], ["$230", "tonic", "steelhelm"], ["elixir", "$250"]], "temple");
+dungeon("starship", "SUNKEN STARSHIP", "starship", 3, 40, 28, 8, "starship", 41, {"3": "grumble"},    [["$300", "manadrop"], ["elixir", "$350", "manadrop"], ["$400"]], "starship");
+dungeon("lab",      "TIME OBSERVATORY","lab",      2, 36, 24, 6, "lab",      53, {},                  [["elixir", "manadew"], ["$500", "tonic"]], "lab");
+dungeon("skullmoon","SKULLMOON KEEP",  "fortress", 4, 42, 28, 8, "fort",     67, {"3": "nyx", "4": "vexor"}, [["elixir", "tonic"], ["manadew", "$600"], ["nectar", "elixir"], []], "skullmoon");
+dungeon("hidden",   "HIDDEN CAVE",     "cave",     1, 34, 22, 6, "fort",     79, {},                  [["star", "$800", "nectar", "elixir", "manadew"]], "hidden");
+# ==============================================================================
+#  THE FIELD: walking around the world, towns and dungeons
+# ==============================================================================
+$G = {}; $A = {}; $STRIP = []; $WSTRIP = []; $HUDROW = []; $CYCON = false; $TICK = 0;   # ($HUDROW is filled in at start-up)
+$SKIFF = art("...w..../..ww..../.www..../ttttttTt/.TTTTTT.");
+$DIRS = {up: [0, -1]; down: [0, 1]; left: [-1, 0]; right: [1, 0]};
+$HOMES = ["pebble", "starhaven", "merrywood", "steelhold", "dune", "gearhaven", "frostfang"];
+$WATERS = "~%";
+$LANDMARK_TILES = "VKCDSGYAZLU";
+
+# ---------------------------------------------------------------- the hero
+function max_hp { return base_hp($G.level); }
+function max_mp { return base_mp($G.level); }
+function hero_atk { return 4 + 2 * $G.level + item_power($G.equip.weapon); }
+function hero_def { return 2 + $G.level + item_power($G.equip.armor) + item_power($G.equip.shield) + item_power($G.equip.helm); }
+function hero_agi { return 5 + $G.level; }
+function flag $name { return get_or($G.flags, $name, false); }
+function set_flag $name, $v = true { $G.flags[$name] = $v; }
+function has_item $id { return get_or($G.items, $id, 0); }
+function give_item $id, $n = 1 { $G.items[$id] = has_item($id) + $n; }
+function take_item $id, $n = 1 { $G.items[$id] = max(0, has_item($id) - $n); if $G.items[$id] == 0 { remove $id from $G.items; } }
+function fmt $s { return replace($s, "<N>", get_or($G, "name", "Hero")); }
+function note $text { say("", fmt($text)); }
+function new_game $name {
+    global $G;
+    $p0 = lm_of("pebble");
+    $G = {name: $name; level: 1; xp: 0; hp: 28; mp: 5; gold: 50; stage: 0; shards: 0; area: "pebble"; x: 15; y: 19; face: "down"; mode: "foot";
+          boatx: 0; boaty: 0; equip: {weapon: "rusty"; armor: "cloth"; shield: ""; helm: ""}; items: {herb: 2; rusty: 1; cloth: 1}; flags: {}; steps: 0; repel: 0; grace: 6;
+          home: "pebble"; retarea: "world"; retx: $p0.x; rety: $p0.y; doorarea: ""; doorx: 0; doory: 0; kills: 0; slotwins: 0; seconds: 0};
+}
+function spells_known { return for each $id in keys($SPELLS) where $SPELLS[$id].level <= $G.level give $id; }
+function heal_hp $n { $G.hp = min(max_hp(), $G.hp + $n); }
+function heal_mp $n { $G.mp = min(max_mp(), $G.mp + $n); }
+
+# experience: raises levels, and tells you what you got
+function gain_xp $n {
+    $G.xp += $n;
+    while $G.level < 30 and $G.xp >= xp_need($G.level + 1) {
+        $oldhp = max_hp(); $oldmp = max_mp(); $oldatk = hero_atk(); $olddef = hero_def();
+        $G.level += 1;
+        $G.hp += max_hp() - $oldhp; $G.mp += max_mp() - $oldmp;
+        $lines = ["<N> reached LEVEL " + $G.level + "!   HP +" + (max_hp() - $oldhp) + "   MP +" + (max_mp() - $oldmp) + "   Strength +" + (hero_atk() - $oldatk) + "   Defence +" + (hero_def() - $olddef) + "."];
+        for each $id in keys($SPELLS) { if $SPELLS[$id].level == $G.level { add "<N> learned the spell " + uppercase($SPELLS[$id].name) + "!" to $lines; } }
+        bell();
+        for each $l in $lines { note($l); }
+    }
+}
+
+# ---------------------------------------------------------------- areas: finding, loading, drawing the ground
+function area_def $id {
+    if $id == "world" { return {id: "world"; name: "LUMERIA"; kind: "world"; w: $WW; h: $WH; rows: $WORLD; start: [1, 1]; npcs: []; doors: {}; objs: {}; zone: ""; dark: false}; }
+    if starts_with($id, "in:") {
+        $key = slice($id, 4, length($id));
+        $p = split($key, ":");
+        return build_interior($AREAS[$p[1]].doors[$p[2]]);
+    }
+    if contains($id, "#") { $p = split($id, "#"); return dungeon_area($p[1], number($p[2])); }
+    return $AREAS[$id];
+}
+function build_strip $rows, $void {
+    $w = length($rows[1]) * 4;
+    $pad = for each $i from 1 to 44 give $void;
+    $blank = for each $i from 1 to $w + 88 give $void;
+    $out = [];
+    repeat 24 times { add $blank to $out; }
+    for each $line in $rows {
+        $r1 = $pad; $r2 = $pad; $r3 = $pad; $r4 = $pad;
+        for each $ch in $line {
+            $t = get_or($TART, $ch, $TART[" "]);
+            $r1 += $t[1]; $r2 += $t[2]; $r3 += $t[3]; $r4 += $t[4];
+        }
+        $r1 += $pad; $r2 += $pad; $r3 += $pad; $r4 += $pad;
+        add $r1 to $out; add $r2 to $out; add $r3 to $out; add $r4 to $out;
+    }
+    repeat 24 times { add $blank to $out; }
+    return $out;
+}
+# changes one tile of the area you are in (and of the picture of it)
+function set_tile $x, $y, $ch {
+    $A.rows[$y] = slice($A.rows[$y], 1, $x - 1) + $ch + slice($A.rows[$y], $x + 1, $A.w);
+    $t = $TART[$ch];
+    for each $j from 1 to 4 { for each $i from 1 to 4 { $STRIP[($y - 1) * 4 + $j + 24][($x - 1) * 4 + $i + 44] = $t[$j][$i]; } }
+}
+function tile_at $x, $y {
+    if $x < 1 or $y < 1 or $x > $A.w or $y > $A.h { return if $A.kind == "world" then "~" else " "; }
+    return $A.rows[$y][$x];
+}
+function chest_flag $x, $y { return "ch:" + $A.id + ":" + $x + "," + $y; }
+function load_area $id, $x, $y {
+    global $A, $STRIP, $WSTRIP;
+    $def = area_def($id);
+    $A = $def;
+    if $id == "world" {
+        if length($WSTRIP) == 0 { $WSTRIP = build_strip($WORLD, $LEG["v"]); }
+        $STRIP = $WSTRIP;
+    } else { $STRIP = build_strip($A.rows, if $A.kind == "town" then $TART[$A.rows[1][1]][2][2] else 1); }
+    $G.area = $id; $G.x = $x; $G.y = $y;
+    if $id != "world" and $G.mode != "foot" { $G.mode = "foot"; }     # nobody rides a skiff down a village street
+    for each $k in keys($A.objs) {
+        $o = $A.objs[$k];
+        if $o.kind == "chest" and flag("ch:" + $id + ":" + $k) { $p = split($k, ","); set_tile(number($p[1]), number($p[2]), "y"); }
+    }
+    if $A.dark { make_light(if has_item("lantern") > 0 then 5 else 3); }
+}
+
+# ---------------------------------------------------------------- drawing the field
+function npc_visible $n { return $G.stage >= $n.min and $G.stage <= $n.max; }
+function npc_at $x, $y {
+    for each $n in $A.npcs { if npc_visible($n) and $n.x == $x and $n.y == $y { return $n; } }
+    return nothing;
+}
+function npc_index $id { for each $i from 1 to length($A.npcs) by 1 { if $A.npcs[$i].id == $id { return $i; } } return 0; }
+function npc_face $id, $dir { $i = npc_index($id); if $i > 0 { $A.npcs[$i].face = $dir; } }
+function hero_look { return if flag("moonform") then "hero_moon" else "hero"; }
+function render_field $ox, $oy, $fr {
+    $cx = ($G.x - 1) * 4 + $ox - 38; $cy = ($G.y - 1) * 4 + $oy - 20;
+    for each $j from 1 to 44 { $PX[$j] = slice($STRIP[$cy + $j + 24], $cx + 45, $cx + 124); }
+    for each $j from 45 to 48 { $PX[$j] = $HUDROW; }
+    $things = [];
+    for each $n in $A.npcs { if npc_visible($n) { add {ky: $n.y * 4; x: $n.x; y: $n.y; look: $n.look; face: $n.face; boat: false} to $things; } }
+    if $A.kind == "world" and $G.mode == "foot" and $G.boatx > 0 { add {ky: $G.boaty * 4 - 1; x: $G.boatx; y: $G.boaty; look: ""; face: "down"; boat: true} to $things; }
+    add {ky: $G.y * 4 + $oy + 1; x: $G.x; y: $G.y; look: hero_look(); face: $G.face; boat: false; hero: true; ox: $ox; oy: $oy} to $things;
+    for each $t in sort_by($things, "ky") {
+        $vx = 39 + ($t.x - $G.x) * 4 - $ox; $vy = 21 + ($t.y - $G.y) * 4 - $oy;
+        if $vx > -8 and $vx < 82 and $vy > -4 and $vy < 52 {
+            if $t.boat { stamp($SKIFF, $vx - 2, $vy); }
+            else {
+                $frames = $SPR[$t.look][$t.face];
+                if get_or($t, "hero", false) and $G.mode != "foot" { stamp($SKIFF, 36, 21); stamp($frames[1], 38, 15); }
+                else { stamp($frames[if $fr == 2 and get_or($t, "hero", false) then 2 else 1], $vx - 1, $vy - 4); }
+            }
+        }
+    }
+}
+function draw_hud {
+    $bg = " on #0e1342";
+    fill_cells(1, 23, 80, 2, "white" + $bg);
+    $hp = $G.hp; $mhp = max_hp();
+    $frac = $hp / $mhp;
+    $bar = clamp(round($frac * 10), if $hp > 0 then 1 else 0, 10);
+    $hc = if $frac > 0.5 then "#5cf07a" else if $frac > 0.25 then "#f8d848" else "#ff5a5a";
+    text_at(2, 23, uppercase($G.name), "bold #ffd84a" + $bg);
+    text_at(2 + length($G.name) + 1, 23, "LV " + $G.level, "bold white" + $bg);
+    $x = 2 + length($G.name) + 1 + 7;
+    text_at($x, 23, "HP", "#9aa4d0" + $bg);
+    text_at($x + 3, 23, "█" * $bar, $hc + $bg); text_at($x + 3 + $bar, 23, "░" * (10 - $bar), "#3a4278" + $bg);
+    text_at($x + 14, 23, pad_left($hp, 3) + "/" + pad_right($mhp, 3), "white" + $bg);
+    text_at($x + 23, 23, "MP", "#9aa4d0" + $bg);
+    text_at($x + 26, 23, pad_left($G.mp, 3) + "/" + pad_right(max_mp(), 3), "#8ab8ff" + $bg);
+    text_at($x + 35, 23, "G", "#ffd84a" + $bg);
+    text_at($x + 37, 23, commas($G.gold), "white" + $bg);
+    text_at(2, 24, $A.name, "bold #c8d0ff" + $bg);
+    text_at(52, 24, "ENTER menu/talk   M map", "#7a84b8" + $bg);
+}
+function present_field $ox, $oy, $fr {
+    render_field($ox, $oy, $fr);
+    if $A.dark { blit_dark(); } else { blit(); }
+    draw_hud();
+    draw_screen();
+}
+function cycle_colours $on {
+    $CYC[$ID_WATER_A] = if $on then $ID_WATER_B else $ID_WATER_A;
+    $CYC[$ID_WATER_B] = if $on then $ID_WATER_A else $ID_WATER_B;
+    $CYC[$ID_FIRE_A] = if $on then $ID_FIRE_B else $ID_FIRE_A;
+    $CYC[$ID_FIRE_B] = if $on then $ID_FIRE_A else $ID_FIRE_B;
+}
+function cycle_reset { cycle_colours(false); }
+function fade_out {
+    for each $k from 1 to 6 {
+        for each $j from 1 to 48 { for each $i from 1 to 80 { $PX[$j][$i] = if $k > 4 then 1 else (if $k > 2 then $DK2[$PX[$j][$i]] else $DK1[$PX[$j][$i]]); } }
+        blit(); draw_screen(); nap(0.08);
+    }
+}
+
+# ---------------------------------------------------------------- moving
+function tile_passable $t, $x, $y {
+    if $A.kind == "world" {
+        if $G.mode == "air" { return true; }
+        if $G.mode == "boat" { return $t == "~" or not (contains($WATERS, $t) or is_solid($t)); }
+        if $x == $G.boatx and $y == $G.boaty { return true; }
+        return not (contains($WATERS, $t) or is_solid($t));
+    }
+    return not is_solid($t);
+}
+function walk_to $dx, $dy {
+    $nx = $G.x + $dx; $ny = $G.y + $dy;
+    $G.face = if $dx < 0 then "left" else if $dx > 0 then "right" else if $dy < 0 then "up" else "down";
+    $t = tile_at($nx, $ny);
+    if $nx < 1 or $ny < 1 or $nx > $A.w or $ny > $A.h { present_field(0, 0, 1); return false; }
+    if npc_at($nx, $ny) != nothing or not tile_passable($t, $nx, $ny) { present_field(0, 0, 1); return false; }
+    for each $k from 1 to 4 {
+        present_field($dx * $k, $dy * $k, if $k % 2 == 0 then 1 else 2);
+        nap(0.018);
+    }
+    $oldx = $G.x; $oldy = $G.y;
+    $G.x = $nx; $G.y = $ny;
+    if $A.kind == "world" {
+        if $G.mode == "foot" and $nx == $G.boatx and $ny == $G.boaty { $G.mode = if flag("moonsails") then "air" else "boat"; }       # climb aboard (it flies, once it has Moon Sails)
+        else if $G.mode == "boat" and $t != "~" and $t != "%" { $G.mode = "foot"; }                                                     # step ashore: the skiff stays where it was
+        else if $G.mode == "air" and contains($LANDMARK_TILES, $t) { $G.mode = "foot"; }                                                # land at a place
+        if $G.mode != "foot" { $G.boatx = $nx; $G.boaty = $ny; }                                                                         # (the skiff always knows where it is)
+        else if $G.boatx == $nx and $G.boaty == $ny { }
+    }
+    return true;
+}
+# ---- the skiff: it is never lost
+# the nearest open sea that someone standing at x, y can really WALK to (not a bay behind a mountain wall)
+function sea_by_foot $sx, $sy, $limit {
+    $seen = {}; $q = [[$sx, $sy]]; $seen[$sx + "," + $sy] = true; $i = 1;
+    while $i <= length($q) and $i <= $limit {
+        $p = $q[$i]; $i += 1;
+        for each $d in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+            $nx = $p[1] + $d[1]; $ny = $p[2] + $d[2];
+            if $nx >= 1 and $ny >= 1 and $nx <= $WW and $ny <= $WH {
+                $t = $WORLD[$ny][$nx];
+                if $t == "~" and contains($OCEAN, $nx + "," + $ny) { return [$nx, $ny]; }
+                if not contains($seen, $nx + "," + $ny) and not (contains($WATERS, $t) or is_solid($t)) { $seen[$nx + "," + $ny] = true; add [$nx, $ny] to $q; }
+            }
+        }
+    }
+    return nothing;
+}
+function bring_skiff_home {
+    if not flag("skiff") { return nothing; }
+    $h = lm_of($G.home);
+    $s = sea_by_foot($h.x, $h.y, 60000);
+    if $s == nothing { $s = sea_near($h.x, $h.y); }
+    $G.boatx = $s[1]; $G.boaty = $s[2];
+}
+function call_skiff {
+    if $A.kind != "world" { note("Not in here! Blow the whistle outdoors, near the water."); return false; }
+    if $G.mode != "foot" { note("<N> is already aboard the skiff. The whistle is just very proud of itself."); return false; }
+    $best = sea_by_foot($G.x, $G.y, 6000);
+    if $best == nothing { note("<N> blows the whistle... but there is no open water within earshot. Try the coast!"); return false; }
+    $G.boatx = $best[1]; $G.boaty = $best[2];
+    note("<N> blows the Hawk Whistle. A faraway horn answers, and the Rusty Hawk comes sailing in over the waves!");
+    present_field(0, 0, 1);
+    return true;
+}
+function repair_skiff {
+    if not flag("skiff") { return nothing; }
+    if has_item("whistle") == 0 { give_item("whistle"); }
+    if $G.mode == "foot" and get_or($G, "boatx", 0) < 1 { bring_skiff_home(); }
+}
+function encounter_rate $t {
+    if $A.kind == "world" {
+        if $G.mode == "air" { return 0; }
+        if $G.mode == "boat" { return 55; }
+        if $t == "r" or $t == "=" { return 22; }
+        if contains("fhbn", $t) { return 100; }
+        return 75;
+    }
+    if $A.kind == "dungeon" { return 85; }
+    return 0;
+}
+function hazard_step $t {
+    if $A.kind == "world" and $t == "b" and $G.mode == "foot" {
+        $G.hp = max(1, $G.hp - max(1, floor(max_hp() / 40)));
+        for each $i from 1 to 2 { fill_cells(1, 1, 80, 22, "on #a02020"); draw_screen(); nap(0.05); present_field(0, 0, 1); }
+    }
+}
+function after_step {
+    $t = tile_at($G.x, $G.y);
+    $G.steps += 1;
+    hazard_step($t);
+    if $A.kind == "world" and contains($LANDMARK_TILES, $t) { return enter_landmark($G.x, $G.y); }
+    if $A.kind != "world" and step_event($t) { return nothing; }
+    if $G.grace > 0 { $G.grace -= 1; }
+    else {
+        $rate = encounter_rate($t);
+        if $G.repel > 0 { $G.repel -= 1; $rate = floor($rate / 5); if $G.repel == 0 { note("The smell of Holy Water has faded away."); } }
+        if $rate > 0 and random(1, 1000) <= $rate {
+            $zone = if $A.kind == "world" then (if $G.mode == "boat" then "sea" else zone_at($G.x, $G.y)) else $A.zone;
+            start_encounter($zone);
+        }
+    }
+}
+function start_encounter $zone {
+    if not contains(keys($ZONES), $zone) { return nothing; }
+    $r = battle(random_item($ZONES[$zone]), nothing);
+    $G.grace = 4;
+    if $r == "lose" { return nothing; }
+}
+
+# ---------------------------------------------------------------- going in and out of places
+function enter_landmark $x, $y {
+    $lmk = nothing;
+    for each $l in $LMS { if $l.x == $x and $l.y == $y { $lmk = $l; } }
+    if $lmk == nothing { return nothing; }
+    $G.retarea = "world"; $G.retx = $x; $G.rety = $y;
+    set_flag("seen:" + $lmk.id);
+    cycle_reset();
+    if $lmk.kind == "dungeon" {
+        if $lmk.id == "skullmoon" and not flag("skullmoon_seen") { set_flag("skullmoon_seen"); }
+        if $lmk.id == "hidden" and not flag("hidden_warned") { set_flag("hidden_warned"); note("A crooked sign: MONSTERS IN HERE ARE VERY, VERY BIG. COME BACK WHEN YOU ARE TOO. -- THE MANAGEMENT"); }
+        fade_out();
+        $a = dungeon_area($lmk.id, 1);
+        load_area(floor_key($lmk.id, 1), $a.start[1], $a.start[2]);
+        present_field(0, 0, 1);
+        say("", $a.name);
+    } else {
+        fade_out();
+        $a = $AREAS[$lmk.id];
+        load_area($lmk.id, $a.start[1], $a.start[2]);
+        if contains($HOMES, $lmk.id) { $G.home = $lmk.id; }
+        present_field(0, 0, 1);
+    }
+}
+function leave_area {
+    fade_out();
+    $lmk = nothing;
+    if $A.kind == "town" { $lmk = lm_of($A.id); }                       # a town: out onto the big map, at that town
+    else if $A.kind == "dungeon" { $lmk = lm_of($DUN[$A.dun].exit); }   # a dungeon: out at its entrance
+    if $A.kind == "interior" and get_or($G, "doorarea", "") != "" {
+        load_area($G.doorarea, $G.doorx, $G.doory);                     # out of a building: back to its door in the town
+    } else if $lmk != nothing {
+        load_area("world", $lmk.x, $lmk.y);
+    } else if $G.retarea != "world" {
+        load_area($G.retarea, $G.retx, $G.rety);                        # (the Age of Legends: back through the time gate)
+    } else {
+        $h = lm_of($G.home);
+        load_area("world", if $G.retx >= 1 and $G.rety >= 1 then $G.retx else $h.x, if $G.retx >= 1 and $G.rety >= 1 then $G.rety else $h.y);
+    }
+    present_field(0, 0, 1);
+}
+function enter_door $x, $y {
+    $d = $A.doors[$x + "," + $y];
+    $G.doorarea = $A.id; $G.doorx = $x; $G.doory = $y;     # (the way back out of a building is kept apart from the way back to the world map)
+    $id = "in:" + $d.key;
+    $in = area_def($id);
+    fade_out();
+    load_area($id, $in.start[1], $in.start[2]);
+    $G.face = "up";
+    present_field(0, 0, 1);
+}
+# stairs, exits, doors, special floor tiles. Gives true when something took the hero somewhere
+function step_event $t {
+    if $t == "E" { leave_area(); return true; }
+    if $t == "O" and contains(keys($A.doors), $G.x + "," + $G.y) { enter_door($G.x, $G.y); return true; }
+    if $A.kind == "dungeon" {
+        if $t == "<" {
+            if $A.floor == 1 { leave_area(); }
+            else {
+                $prev = gen_floor($DUN[$A.dun], $A.floor - 1);
+                fade_out(); load_area(floor_key($A.dun, $A.floor - 1), $prev.down[1] + 1, $prev.down[2]); present_field(0, 0, 1);
+            }
+            return true;
+        }
+        if $t == ">" {
+            $bid = get_or($DUN[$A.dun].bosses, text($A.floor), "");
+            if $bid != "" and not flag("boss:" + $bid) { boss_event($bid); if not flag("boss:" + $bid) { return false; } }
+            $nxt = gen_floor($DUN[$A.dun], $A.floor + 1);
+            fade_out(); load_area(floor_key($A.dun, $A.floor + 1), $nxt.up[1] + 1, $nxt.up[2]); present_field(0, 0, 1);
+            return true;
+        }
+        if $t == "@" { return special_floor_event(); }
+    }
+    if $t == "@" and $A.id == "past" { return special_floor_event(); }
+    return false;
+}
+
+# ---------------------------------------------------------------- talking, chests, signs
+function say_lines $who, $lines { for each $l in $lines { say($who, fmt($l)); } }
+function talk $n {
+    if $n.special != "" { story_talk($n); return nothing; }
+    say_lines($n.name, $n.lines);
+}
+function give_loot $loot {
+    if starts_with($loot, "$") {
+        $g = number(slice($loot, 2, length($loot)));
+        $G.gold += $g;
+        note("<N> opened the chest and found " + commas($g) + " gold!");
+    } else {
+        give_item($loot);
+        note("<N> opened the chest and found a " + uppercase($ITEMS[$loot].name) + "!");
+    }
+}
+function open_chest $x, $y {
+    $o = get_or($A.objs, $x + "," + $y, nothing);
+    if $o == nothing { return nothing; }
+    if flag(chest_flag($x, $y)) { note("The chest is empty."); return nothing; }
+    set_flag(chest_flag($x, $y));
+    set_tile($x, $y, "y");
+    present_field(0, 0, 1);
+    if $o.loot == "frogcrown" { set_flag("frogcrown"); note("<N> found a tiny golden crown. It's frog-sized. It smells faintly of pond."); return nothing; }
+    if starts_with($o.loot, "mimic") { give_loot("$50"); return nothing; }
+    give_loot($o.loot);
+}
+function interact {
+    if $A.kind == "world" and $G.mode == "air" {
+        $under = tile_at($G.x, $G.y);
+        if contains($WATERS, $under) or is_solid($under) { note("The skiff cannot land here. Find some open ground."); }
+        else if ask_yes_no("Land the skiff here?") { $G.mode = "foot"; $G.boatx = $G.x; $G.boaty = $G.y; present_field(0, 0, 1); }
+        return true;
+    }
+    $d = get_or($DIRS, $G.face, [0, 1]);
+    $fx = $G.x + $d[1]; $fy = $G.y + $d[2];
+    $t = tile_at($fx, $fy);
+    $n = npc_at($fx, $fy);
+    if $n == nothing and contains("$tH", $t) { $n = npc_at($fx + $d[1], $fy + $d[2]); }
+    if $n != nothing {
+        npc_face($n.id, if $d[1] < 0 then "right" else if $d[1] > 0 then "left" else if $d[2] > 0 then "up" else "down");
+        present_field(0, 0, 1);
+        talk($n);
+        return true;
+    }
+    if $t == "X" { open_chest($fx, $fy); return true; }
+    if $t == "y" { note("The chest is empty."); return true; }
+    if $t == "?" { $o = get_or($A.objs, $fx + "," + $fy, nothing); if $o != nothing { note($o.text); } return true; }
+    if $t == "J" {
+        if has_item("brasskey") > 0 {
+            take_item("brasskey"); set_tile($fx, $fy, "-"); present_field(0, 0, 1);
+            note("<N> unlocked the door with the Brass Key. The key crumbled to dust. Dramatic!");
+        } else { note("The door is locked. A Brass Key would do the trick."); }
+        return true;
+    }
+    if $t == "(" { stone_event(); return true; }
+    if $t == ")" { note("The stone is cracked and sulking. Moss is already moving in."); return true; }
+    if $t == "F" { note("A fountain. The water is clear, cold and slightly magic. You feel a little better about everything."); return true; }
+    if $t == "B" and $A.kind == "interior" and not $A.inn_of { note("A comfy bed. You'd love a nap, but a hero's work is never done. (Pip says it counts as stretching.)"); return true; }
+    if $t == "H" { note("Shelves full of curious things. None of them for you, sadly."); return true; }
+    if $t == "o" { note("A barrel. It smells of pickles and old adventures."); return true; }
+    if $t == "I" and $A.kind != "world" { return false; }
+    return false;
+}
+
+# ---------------------------------------------------------------- the people wander about
+function wander_npcs {
+    for each $i from 1 to length($A.npcs) by 1 {
+        $n = $A.npcs[$i];
+        if $n.move and npc_visible($n) and random(1, 100) <= 12 {
+            if not contains(keys($n), "hx") { $A.npcs[$i].hx = $n.x; $A.npcs[$i].hy = $n.y; $n = $A.npcs[$i]; }
+            $dn = random_item(["up", "down", "left", "right"]);
+            $dd = $DIRS[$dn];
+            $nx = $n.x + $dd[1]; $ny = $n.y + $dd[2];
+            $tt = tile_at($nx, $ny);
+            if abs($nx - $n.hx) <= 3 and abs($ny - $n.hy) <= 3 and not is_solid($tt) and not contains("EO@<>", $tt) and not ($nx == $G.x and $ny == $G.y) and npc_at($nx, $ny) == nothing {
+                $A.npcs[$i].x = $nx; $A.npcs[$i].y = $ny; $A.npcs[$i].face = $dn;
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- the main loop of exploring
+function field_loop {
+    global $CYCON, $TICK, $SCENE;
+    $SCENE = "field";
+    present_field(0, 0, 1);
+    while true {
+        $k = get_key(0.3);
+        if $k == "" {
+            $TICK += 1;
+            $CYCON = not $CYCON;
+            cycle_colours($CYCON);
+            if $TICK % 2 == 0 { wander_npcs(); }
+            $G.seconds += 0.3;
+            present_field(0, 0, 1);
+        } else if contains($DIRS, $k) {
+            $d = $DIRS[$k];
+            while true {
+                if walk_to($d[1], $d[2]) { after_step(); }
+                $k = drain_keys();
+                if not contains($DIRS, $k) { stop; }
+                $d = $DIRS[$k];
+                if get_or($G, "quit", false) { stop; }
+            }
+            present_field(0, 0, 1);
+            if $k != "" and not contains($DIRS, $k) { handle_key($k); }
+        } else { handle_key($k); }
+        if get_or($G, "quit", false) { $SCENE = "none"; return nothing; }
+    }
+}
+function handle_key $k {
+    if is_confirm($k) { if not interact() { main_menu(); } }
+    else if $k == "escape" or $k == "tab" or $k == "x" or $k == "c" { main_menu(); }
+    else if $k == "m" { world_map(); }
+    present_field(0, 0, 1);
+}
+# ==============================================================================
+#  BATTLES: animated backdrops, big monsters, and a Dragon Warrior style fight
+# ==============================================================================
+$B = {}; $BGT = {};
+$TAU = 6.2831853;
+
+# ---------------------------------------------------------------- backdrops. Everything is made once, when the game starts.
+# farshape / midshape: hills peaks trees dunes city none.   deco: clouds sun suns stars moon snow sparks torches crystals none
+function skyline $shape, $amp, $seed {
+    $out = [];
+    for each $x from 1 to 320 {
+        $a = $TAU * $x / 320;
+        $h = 0;
+        if $shape == "hills" { $h = $amp * (0.55 + 0.3 * sin($a * 3) + 0.15 * sin($a * 7 + 1)); }
+        else if $shape == "peaks" { $h = $amp * (0.25 + 0.75 * abs(sin($a * 4 + $seed)) ^ 1.3); }
+        else if $shape == "trees" { $h = $amp * (0.6 + 0.2 * abs(sin($a * 13)) + 0.2 * hash2(floor($x / 3), $seed)); }
+        else if $shape == "dunes" { $h = $amp * (0.5 + 0.3 * sin($a * 3 + $seed) + 0.12 * sin($a * 8)); }
+        else if $shape == "city" { $h = $amp * (0.25 + 0.75 * hash2(floor($x / 6), $seed)); }
+        add round($h) to $out;
+    }
+    return $out;
+}
+function bg_theme $name, $sky1, $sky2, $far, $mid, $g1, $g2, $farshape, $midshape, $deco, $indoor, $w1, $w2, $pillar {
+    $sky = [];
+    for each $y from 1 to 24 {
+        $c = col(mix_hex($sky1, $sky2, floor(($y - 1) / 3) / 7));
+        add (for each $x from 1 to 80 give $c) to $sky;
+    }
+    $BGT[$name] = {sky: $sky; far: col($far); mid: col($mid); g1: col($g1); g2: col($g2); farh: skyline($farshape, 12, 1); midh: skyline($midshape, 6, 5);
+                   farshape: $farshape; midshape: $midshape; deco: $deco; indoor: $indoor; w1: col($w1); w2: col($w2); pillar: col($pillar);
+                   shadow: col(mix_hex($g1, "#000000", 0.45)); white: col("#ffffff"); yellow: col("#fff0a0"); orange: col("#f49436"); crack: col("#5a3a78")};
+}
+#            name       sky top    sky low    far        mid        ground 1   ground 2   far    mid    deco
+bg_theme("plains",   "#4aa8ee", "#cdf0ff", "#7cc08c", "#4aa84e", "#58b848", "#4aa83e", "hills", "hills", "clouds", false, "#000000", "#000000", "#000000");
+bg_theme("forest",   "#2e6a6a", "#9ad0a8", "#2a6a48", "#1f5230", "#3a8a3a", "#2f7a32", "trees", "trees", "none",   false, "#000000", "#000000", "#000000");
+bg_theme("swamp",    "#5a6a4a", "#b4c47c", "#4a5a3a", "#38482c", "#4a6a3a", "#3c5a30", "trees", "hills", "none",   false, "#000000", "#000000", "#000000");
+bg_theme("mountain", "#7a98d8", "#e4ecff", "#8c8ca4", "#6a6a7e", "#8a8070", "#7a7060", "peaks", "hills", "clouds", false, "#000000", "#000000", "#000000");
+bg_theme("desert",   "#f09a58", "#ffeab4", "#e0b060", "#cf9848", "#f0d080", "#e0c070", "dunes", "dunes", "suns",   false, "#000000", "#000000", "#000000");
+bg_theme("snow",     "#9ab8e8", "#eef6ff", "#c8d8f0", "#a8c0e0", "#f4f8ff", "#dce8f8", "peaks", "trees", "snow",   false, "#000000", "#000000", "#000000");
+bg_theme("scrap",    "#8a5a3a", "#e4a874", "#5a4a48", "#3a3030", "#6a6a74", "#5a5a64", "city",  "city",  "sparks", false, "#000000", "#000000", "#000000");
+bg_theme("sea",      "#3a78c8", "#c0eaff", "#9ac0e0", "#6aa0d8", "#2c7ad4", "#1e5eb4", "none",  "none",  "clouds", false, "#000000", "#000000", "#000000");
+bg_theme("cave",     "#2a2230", "#4a3a48", "#3a2e3a", "#2a2230", "#5a4a3a", "#4e4034", "peaks", "peaks", "crystals", true, "#4a3c46", "#2e262e", "#6a5a66");
+bg_theme("keep",     "#2a2a3a", "#4a4a5a", "#3a3a4a", "#2a2a3a", "#7a7a8a", "#6a6a7a", "none",  "none",  "torches", true, "#6a6a80", "#4a4a5e", "#8a8aa0");
+bg_theme("temple",   "#1e3a2a", "#3a5a40", "#2a4a34", "#1e3a2a", "#5a8a58", "#4a7a4a", "none",  "none",  "torches", true, "#3a6a4c", "#2a4a38", "#6aa070");
+bg_theme("ship",     "#1e2a44", "#3a4a6a", "#2a3a5a", "#1e2a44", "#4a5878", "#3a4666", "none",  "none",  "lights",  true, "#4a5a7a", "#2e3a58", "#7088b0");
+bg_theme("lab",      "#2a1a4a", "#5a3a8a", "#3a2a5a", "#2a1a4a", "#5a3a90", "#4a2e78", "none",  "none",  "crystals", true, "#4a3078", "#32204e", "#8a58c8");
+bg_theme("fortress", "#12082a", "#5a2a78", "#2a1a48", "#1a1030", "#3a2c60", "#2c2048", "peaks", "city",  "moon",    false, "#000000", "#000000", "#d8c8ff");
+bg_theme("legend",   "#c8584a", "#f8c880", "#6a3a5a", "#4a2a46", "#5a3a3a", "#4a2e30", "city",  "hills", "suns",    false, "#000000", "#000000", "#000000");
+$BG_FOR = {plains: "plains"; forest: "forest"; swamp: "swamp"; mount: "mountain"; desert: "desert"; snow: "snow"; scrap: "scrap"; sea: "sea"; grotto: "cave"; keep: "keep";
+           temple: "temple"; starship: "ship"; lab: "lab"; fort: "fortress"; boss: "fortress"};
+$DISC = {};
+for each $r in [2, 4, 6] { $pts = []; for each $dy from -$r to $r { for each $dx from -$r to $r { if $dx * $dx + $dy * $dy <= $r * $r + 1 { add [$dx, $dy] to $pts; } } } $DISC[text($r)] = $pts; }
+function disc $cx, $cy, $r, $c { for each $p in $DISC[text($r)] { px_put($cx + $p[1], $cy + $p[2], $c); } }
+
+# one picture of the backdrop. t counts frames: things in front slide faster than things far away
+function bg_frame $th, $t {
+    $o1 = floor($t * 0.35); $o2 = floor($t * 0.9);
+    if $th.indoor {
+        for each $y from 1 to 24 {
+            $row = for each $x from 1 to 80 give (if (floor(($y - 1) / 4) % 2 == 0 and ($x + $o1) % 10 == 0) or (floor(($y - 1) / 4) % 2 == 1 and ($x + $o1 + 5) % 10 == 0) or $y % 4 == 0 then $th.w2 else $th.w1);
+            $PX[$y] = $row;
+        }
+        for each $x from 1 to 80 { if ($x + $o2) % 28 < 4 { for each $y from 1 to 24 { $PX[$y][$x] = $th.pillar; } } }
+    } else {
+        for each $y from 1 to 24 { $PX[$y] = $th.sky[$y]; }
+        if $th.deco == "clouds" { for each $k from 0 to 2 { $cx = ($k * 33 + floor($t * 0.25)) % 100 - 15; px_rect($cx, 4 + $k * 4, 12, 2, $th.white); px_rect($cx + 3, 3 + $k * 4, 6, 1, $th.white); } disc(66, 8, 4, $th.yellow); }
+        else if $th.deco == "suns" { disc(60, 9, 4, $th.yellow); disc(70, 14, 2, $th.orange); }
+        else if $th.deco == "moon" { disc(58, 11, 6, $th.pillar); for each $i from -4 to 4 { px_put(58 + $i, 11 + floor($i / 2), $th.crack); px_put(60 - floor($i / 2), 7 + $i + 4, $th.crack); } }
+        if $th.deco == "moon" or $th.deco == "snow" { for each $i from 1 to 16 { if ($t + $i * 3) % 6 < 4 { px_put(($i * 47) % 80 + 1, ($i * 13) % 20 + 1, $th.white); } } }
+        if $th.farshape != "none" { for each $x from 1 to 80 { $h = $th.farh[($x + $o1) % 320 + 1]; if $h > 0 { for each $y from 24 - $h to 24 by 1 { $PX[$y][$x] = $th.far; } } } }
+        if $th.midshape != "none" { for each $x from 1 to 80 { $h = $th.midh[($x + $o2) % 320 + 1]; if $h > 0 { for each $y from 24 - $h to 24 by 1 { $PX[$y][$x] = $th.mid; } } } }
+    }
+    for each $y from 25 to 48 {
+        $d = $y - 24;
+        $off = floor($t * $d * 0.09);
+        $cw = 3 + floor($d / 4);
+        $band = floor($d / 3);
+        $PX[$y] = for each $x from 1 to 80 give (if (floor(($x + $off) / $cw) + $band) % 2 == 0 then $th.g1 else $th.g2);
+    }
+    if $th.deco == "torches" { for each $x from 1 to 80 { if ($x + $o2) % 28 == 1 { px_rect($x, 8, 2, 3, if $t % 4 < 2 then $th.yellow else $th.orange); } } }
+    else if $th.deco == "lights" { for each $x from 1 to 80 { if ($x + $o2) % 14 == 3 { px_rect($x, 6, 3, 1, if $t % 8 < 4 then $th.yellow else $th.white); } } }
+    else if $th.deco == "crystals" { for each $i from 1 to 7 { if ($t + $i * 5) % 12 < 8 { px_put(($i * 31) % 78 + 2, ($i * 7) % 18 + 3, $th.white); } } }
+    else if $th.deco == "snow" { for each $i from 1 to 24 { px_put(($i * 29 + floor($t * 0.4 * (1 + $i % 3))) % 80 + 1, ($i * 17 + $t * (1 + $i % 3)) % 46 + 1, $th.white); } }
+    else if $th.deco == "sparks" { for each $i from 1 to 8 { px_put(($i * 23) % 78 + 2, 46 - ($i * 5 + $t) % 22, $th.orange); } }
+}
+
+# ---------------------------------------------------------------- drawing a battle
+$VERBS = {slime: "jiggles into view"; bat: "flutters out of nowhere"; hound: "growls and bares its teeth"; mushroom: "pops up out of the ground"; treant: "creaks forward";
+          skeleton: "rattles into view"; imp: "cackles and appears"; toad: "hops out"; ghost: "drifts closer"; golem: "stomps in"; cactus: "wobbles up";
+          robot: "beeps and whirs to life"; mimic: "snaps its lid open"; knight: "clanks forward"; wizard: "appears in a puff of smoke"; squid: "rises from the waves";
+          crab: "scuttles up"; troll: "lumbers in"};
+function tN { return if $B.boss then $B.name else "The " + $B.name; }
+function tn { return if $B.boss then $B.name else "the " + $B.name; }
+function flyer $shape { return $shape == "bat" or $shape == "ghost" or $shape == "squid"; }
+function pop_number $text, $col { $B.pop = {text: $text; style: $col; ttl: 7}; }
+function compose_battle $shx {
+    $B.t += 1;
+    bg_frame($B.th, $B.t);
+    $sp = $MSPR[$B.mid];
+    $big = $B.boss;
+    $size = if $big then 32 else 24;
+    $bob = round(sin($B.t * 0.22) * (if flyer($B.shape) then 2 else 1));
+    $ex = 40 - floor($size / 2); $ey = (if $big then 3 else 7) + $bob - (if flyer($B.shape) then 2 else 0);
+    if $B.hp > 0 or $B.dis > 0 {
+        px_rect($ex + 3, 30 + (if $big then 3 else 0), $size - 6, 2, $B.th.shadow);
+        stamp($sp, $ex, $ey, 2, if $B.flash > 0 then $B.th.white else 0, $B.dis);
+    }
+    if $B.flash > 0 { $B.flash -= 1; }
+    if $shx != 0 {
+        for each $j from 1 to 48 { $row = $PX[$j]; $PX[$j] = if $shx > 0 then (slice($row, 80 - $shx + 1, 80) + slice($row, 1, 80 - $shx)) else (slice($row, 1 - $shx + 0, 80) + slice($row, 1, 0 - $shx)); }
+    }
+    blit();
+    # the hero's window
+    window(1, 1, 24, 6);
+    text_at(3, 2, uppercase($G.name), $S_NAME);
+    text_at(14, 2, "LV " + $G.level, $S_WIN);
+    $frac = $G.hp / max_hp();
+    $bar = clamp(round($frac * 10), if $G.hp > 0 then 1 else 0, 10);
+    $hc = if $frac > 0.5 then "#5cf07a" else if $frac > 0.25 then "#f8d848" else "#ff5a5a";
+    text_at(3, 3, "HP", $S_DIM); text_at(6, 3, "█" * $bar, $hc + " on #0e1342"); text_at(6 + $bar, 3, "░" * (10 - $bar), "#3a4278 on #0e1342");
+    text_at(3, 4, pad_left($G.hp, 4) + "/" + pad_right(max_hp(), 4), "bold white on #0e1342");
+    text_at(3, 5, "MP " + pad_left($G.mp, 3) + "/" + pad_right(max_mp(), 3), "#8ab8ff on #0e1342");
+    if $B.moon { text_at(17, 5, "MOON", "bold #ffd84a on #0e1342"); }
+    if $B.hsleep > 0 { text_at(17, 4, "zzz", "bold #8ab8ff on #0e1342"); }
+    # the messages
+    window(22, 18, 58, 7);
+    for each $i from 1 to length($B.log) by 1 { text_at(24, 18 + $i, $B.log[$i], $S_WIN); }
+    if length($B.pop) > 0 and $B.pop.ttl > 0 {
+        text_at(if $B.boss then 60 else 56, if $B.pop.ttl > 3 then 8 else 9, $B.pop.text, "bold " + $B.pop.style + " on #000000");
+        $B.pop.ttl -= 1;
+    }
+}
+function render_battle $shx { compose_battle($shx); draw_screen(); }
+function bwait $seconds {
+    if $SCRIPTED { return nothing; }
+    $n = max(1, round($seconds / 0.07));
+    for each $i from 1 to $n { render_battle(0); if get_key(0.07) != "" { return nothing; } }
+}
+function bmsg $text {
+    for each $l in wrap(fmt($text), 54) {
+        add $l to $B.log;
+        if length($B.log) > 5 { remove 1 from $B.log; }
+        render_battle(0);
+        bwait(0.55);
+    }
+}
+function bflash { $B.flash = 2; render_battle(0); nap(0.05); render_battle(0); nap(0.05); }
+function bshake { for each $s in [3, -3, 2, -2, 1, 0] { render_battle($s); nap(0.03); } }
+# the command list. gives the number chosen
+function bmenu $lines {
+    $n = length($lines); $cur = 1;
+    while true {
+        compose_battle(0);
+        window(1, 17, 21, 2 + $n);
+        for each $i from 1 to $n by 1 {
+            text_at(3, 17 + $i, if $i == $cur then "▶" else " ", $S_NAME);
+            text_at(5, 17 + $i, pad_right($lines[$i], 15), if $i == $cur then "bold white on #0e1342" else "#b4bce8 on #0e1342");
+        }
+        draw_screen();
+        $k = get_key(0.09);
+        if $k == "up" { $cur = if $cur > 1 then $cur - 1 else $n; }
+        else if $k == "down" { $cur = if $cur < $n then $cur + 1 else 1; }
+        else if is_confirm($k) { return $cur; }
+    }
+}
+function battle_wipe {
+    for each $k from 1 to 8 {
+        for each $j from 1 to 48 { if ($j + $k) % 3 != 0 { $PX[$j] = for each $x from 1 to 80 give (if $k % 2 == 0 then $PX[$j][$x] else 1); } }
+        blit(); draw_screen(); nap(0.05);
+    }
+    for each $k from 1 to 3 { px_clear(if $k % 2 == 1 then $LEG["w"] else 1); blit(); draw_screen(); nap(0.05); }
+}
+
+# ---------------------------------------------------------------- the rules
+function rnd_range $a, $b { return $a + random(0, 1000) / 1000 * ($b - $a); }
+function moon_atk { return if $B.moon then 1.3 + 0.15 * $G.shards else 1; }
+function moon_def { return if $B.moon then 1.2 + 0.08 * $G.shards else 1; }
+function is_ab $a { return contains($B.ab, $a); }
+function hit_enemy $dmg {
+    $B.hp -= $dmg;
+    pop_number(text($dmg), "#ffffff");
+    bflash();
+    if $B.hp < 0 { $B.hp = 0; }
+}
+function hit_hero $dmg {
+    $G.hp -= $dmg;
+    pop_number("-" + $dmg, "#ff6a6a");
+    bshake();
+    if $G.hp < 0 { $G.hp = 0; }
+}
+function hero_attack {
+    $atk = hero_atk() * moon_atk();
+    if random(1, 100) <= (if is_ab("fast") then 14 else 5) { bmsg("<N> attacks, but the " + $B.name + " dodges!"); return nothing; }
+    if random(1, 16) == 1 {
+        $dmg = round($atk * rnd_range(0.95, 1.25));
+        bmsg("SMASHING BLOW!  <N> strikes the " + $B.name + " for " + $dmg + "!");
+    } else {
+        $base = $atk - $B.def / 2;
+        $dmg = if $base <= 1 then random(1, 2) else max(1, round($base * rnd_range(0.75, 1.1)));
+        bmsg("<N> attacks!  The " + $B.name + " takes " + $dmg + " damage.");
+    }
+    hit_enemy($dmg);
+    if is_ab("thorn") and random(1, 5) == 1 and $B.hp > 0 { $t = max(1, floor($B.atk / 6)); bmsg("Ouch! Thorns prick <N> for " + $t + "."); hit_hero($t); }
+}
+function enemy_special {
+    $kinds = [];
+    for each $a in ["sleep", "zap", "fire", "steal", "split"] { if is_ab($a) { add $a to $kinds; } }
+    return if length($kinds) == 0 then "" else random_item($kinds);
+}
+function enemy_attack {
+    $def = hero_def() * moon_def() * (if $B.barrier then 1.5 else 1);
+    if random(1, 28) == 1 { bmsg(tN() + " attacks, but <N> nimbly dodges!"); return nothing; }
+    $base = $B.atk - $def / 2;
+    $dmg = if $base <= 1 then random(0, 1) else max(1, round($base * rnd_range(0.7, 1.05)));
+    if $B.defend { $dmg = ceil($dmg / 2); }
+    if $dmg == 0 { bmsg(tN() + " attacks, but it tickles."); return nothing; }
+    bmsg(tN() + " attacks!  <N> takes " + $dmg + " damage.");
+    hit_hero($dmg);
+}
+function enemy_turn {
+    if $G.hp <= 0 or $B.hp <= 0 { return nothing; }
+    if $B.esleep > 0 {
+        if random(1, 3) == 1 { $B.esleep = 0; bmsg(tN() + " wakes up!"); }
+        else { $B.esleep -= 1; bmsg(tN() + " is snoozing peacefully."); return nothing; }
+    }
+    if is_ab("flee") and random(1, 3) == 1 { bmsg(tN() + " zooms away at top speed!"); $B.over = "fled"; return nothing; }
+    $special = length($B.ab) > 0 and (random(1, 100) <= (if $B.boss then 40 else 28));
+    $kind = if $special then enemy_special() else "";
+    if $special and $kind == "" { $special = false; }
+    if $kind == "sleep" {
+        bmsg(tN() + " casts a sleepy spell!");
+        if $B.hsleep > 0 or random(1, 3) == 1 { bmsg("<N> resists, and yawns rudely."); }
+        else { $B.hsleep = random(1, 2); bmsg("<N> drops off to sleep... zzz."); }
+    } else if $kind == "zap" {
+        $dmg = max(2, round($B.atk * rnd_range(0.9, 1.15) * (if $B.barrier then 0.8 else 1)));
+        bmsg(tN() + " casts ZAP!  <N> takes " + $dmg + " damage.");
+        hit_hero($dmg);
+    } else if $kind == "fire" {
+        $dmg = max(2, round($B.atk * rnd_range(1.0, 1.4) * (if $B.barrier then 0.8 else 1)));
+        bmsg(tN() + " breathes a blast of fire!  <N> takes " + $dmg + " damage.");
+        hit_hero($dmg);
+    } else if $kind == "steal" {
+        $g = min($G.gold, random(10, 30) + floor($G.gold / 10));
+        $G.gold -= $g;
+        bmsg(tN() + " snatches " + $g + " gold and scampers off!");
+        $B.over = "fled";
+    } else if $kind == "split" {
+        if $B.hp < $B.maxhp * 0.6 { $h = floor($B.maxhp / 6); $B.hp = min($B.maxhp, $B.hp + $h); bmsg(tN() + " gulps down some small slimes and heals " + $h + " HP!"); }
+        else { enemy_attack(); }
+    } else {
+        enemy_attack();
+        if is_ab("double") and $G.hp > 0 { enemy_attack(); }
+    }
+}
+
+# ---------------------------------------------------------------- the hero's choices
+function battle_spells { return for each $id in spells_known() where contains(["heal", "hurt", "sleep", "buff"], $SPELLS[$id].kind) give $id; }
+function cast_in_battle $id {
+    $sp = $SPELLS[$id];
+    if $G.mp < $sp.mp { bmsg("Not enough MP!"); return false; }
+    $G.mp -= $sp.mp;
+    if $sp.kind == "heal" {
+        $h = if $sp.power >= 9999 then max_hp() else $sp.power + $G.level * 3 + (if $B.moon then 20 + 10 * $G.shards else 0);
+        heal_hp($h);
+        pop_number("+" + min($h, max_hp()), "#7cf08c");
+        bmsg("<N> casts " + uppercase($sp.name) + "!  HP is restored.");
+    } else if $sp.kind == "hurt" {
+        $dmg = max(3, round(($sp.power + $G.level * 2) * rnd_range(0.9, 1.15) * (if $B.moon then moon_atk() else 1) - $B.def / 4));
+        bmsg("<N> casts " + uppercase($sp.name) + "!  The " + $B.name + " takes " + $dmg + " damage.");
+        hit_enemy($dmg);
+    } else if $sp.kind == "sleep" {
+        bmsg("<N> casts " + uppercase($sp.name) + "!");
+        if $B.boss { bmsg(tN() + " is far too grumpy to sleep."); }
+        else if random(1, 100) <= 75 { $B.esleep = random(2, 4); bmsg(tN() + " nods off..."); }
+        else { bmsg(tN() + " yawns, but stays awake."); }
+    } else if $sp.kind == "buff" {
+        $B.barrier = true;
+        bmsg("<N> casts " + uppercase($sp.name) + "!  A shimmering shield appears.");
+    }
+    return true;
+}
+function use_item_battle $id {
+    $it = $ITEMS[$id];
+    take_item($id);
+    if $it.kind == "heal" {
+        $h = $it.power;
+        heal_hp($h);
+        pop_number("+" + min($h, max_hp()), "#7cf08c");
+        bmsg("<N> uses the " + $it.name + ".  HP is restored!");
+    } else {
+        heal_mp($it.power);
+        bmsg("<N> uses the " + $it.name + ".  MP is restored!");
+    }
+}
+function moon_transform {
+    $G.mp -= 8;
+    bmsg("<N> raises the Moonblade hilt high!");
+    bmsg("\"BY THE POWER OF THE MOON!\"");
+    for each $k from 1 to 8 {
+        px_clear(if $k % 2 == 1 then $LEG["w"] else $LEG["p"]);
+        for each $i from 1 to 24 { px_put(random(1, 80), random(1, 48), $LEG["y"]); }
+        blit(); draw_screen(); nap(0.06);
+    }
+    $B.moon = true;
+    bmsg("Moonlight wraps around <N>!  Attack and defence soar!");
+}
+function try_run {
+    if $B.boss { bmsg("There is no escaping this fight!"); return false; }
+    $chance = clamp(round(hero_agi() * 100 / (hero_agi() + $B.agi)), 25, 90);
+    bmsg("<N> turns tail and runs!");
+    if random(1, 100) <= $chance { $B.over = "run"; return true; }
+    bmsg("...but the " + $B.name + " blocks the way!");
+    return false;
+}
+$CAT_LINES = ["Sir Purrcival licks a paw. 'Hit it harder. Or softer. Whichever.'", "Sir Purrcival yowls: 'Mighty hero, I believe in you! Mostly.'", "Sir Purrcival: 'Nine lives, I have. You have one. Be careful.'",
+              "Sir Purrcival knocks a pebble off a ledge. It's not helping, but it's relaxing.", "Sir Purrcival: 'If this goes badly, I was never here.'"];
+
+# one round of the hero's turn. gives true if the hero used up the turn
+function hero_turn {
+    if $B.hsleep > 0 {
+        if random(1, 100) <= 40 { $B.hsleep = 0; bmsg("<N> wakes up!"); }
+        else { $B.hsleep -= 1; bmsg("<N> is fast asleep..."); return true; }
+    }
+    $B.defend = false;
+    while true {
+        $opts = ["ATTACK", "MAGIC", "ITEM", "DEFEND"];
+        if $G.shards >= 1 and not $B.moon { add "MOON POWER" to $opts; }
+        add "RUN" to $opts;
+        $c = $opts[bmenu($opts)];
+        if $c == "ATTACK" { hero_attack(); return true; }
+        else if $c == "DEFEND" { $B.defend = true; bmsg("<N> braces behind a guard."); return true; }
+        else if $c == "RUN" { try_run(); return true; }
+        else if $c == "MOON POWER" {
+            if $G.mp < 8 { bmsg("Not enough MP! (Moon Power costs 8.)"); } else { moon_transform(); return true; }
+        } else if $c == "MAGIC" {
+            $ids = battle_spells();
+            if length($ids) == 0 { bmsg("<N> doesn't know any magic yet."); }
+            else {
+                $lines = for each $id in $ids give pad_right($SPELLS[$id].name, 14) + pad_left($SPELLS[$id].mp, 2) + "MP";
+                $hints = for each $id in $ids give $SPELLS[$id].desc;
+                $pick = menu(24, 6, 26, $lines, "MAGIC", 1, $hints);
+                if $pick > 0 and cast_in_battle($ids[$pick]) { return true; }
+            }
+        } else if $c == "ITEM" {
+            $ids = for each $id in keys($G.items) where contains(["heal", "mp"], $ITEMS[$id].kind) give $id;
+            if length($ids) == 0 { bmsg("<N> has nothing useful to use."); }
+            else {
+                $lines = for each $id in $ids give pad_right($ITEMS[$id].name, 18) + "x" + $G.items[$id];
+                $hints = for each $id in $ids give $ITEMS[$id].desc;
+                $pick = menu(24, 6, 30, $lines, "ITEMS", 1, $hints);
+                if $pick > 0 { use_item_battle($ids[$pick]); return true; }
+            }
+        }
+    }
+}
+
+function battle_init $mid, $zone {
+    global $B;
+    $m = $MONS[$mid];
+    $B = {mid: $mid; name: $m.name; shape: $m.shape; hp: $m.hp; maxhp: $m.hp; atk: $m.atk; def: $m.def; agi: $m.agi; ab: $m.ab; boss: $m.boss;
+          th: $BGT[get_or($BG_FOR, $zone, "plains")]; t: 0; flash: 0; dis: 0; log: []; pop: ""; moon: false; barrier: false; defend: false; hsleep: 0; esleep: 0; over: ""};
+}
+# ---------------------------------------------------------------- a whole battle. opt: bg (backdrop), intro (lines), win (a line)
+# gives "win", "run", "fled" (the monster ran off) or "lose"
+function battle $mid, $opt {
+    global $B, $SCENE;
+    $m = $MONS[$mid];
+    $o = if $opt == nothing then {} else $opt;
+    cycle_reset();
+    $prevscene = $SCENE; $SCENE = "battle";
+    $zone = get_or($o, "bg", $m.zone);
+    battle_init($mid, $zone);
+    battle_wipe();
+    render_battle(0);
+    nap(0.3);
+    if contains(keys($o), "intro") { for each $l in $o.intro { bmsg($l); } }
+    else { bmsg("A " + $B.name + " " + get_or($VERBS, $B.shape, "appears") + "!"); }
+    $first = random(1, 100) <= clamp(round($B.agi * 100 / ($B.agi + hero_agi() * 3)), 5, 40);
+    if $first and not $B.boss { bmsg(tN() + " strikes first!"); enemy_turn(); }
+    while $B.over == "" {
+        if $G.hp <= 0 { stop; }
+        hero_turn();
+        if $B.hp <= 0 or $B.over != "" { stop; }
+        if random(1, 12) == 1 { bmsg(random_item($CAT_LINES)); }
+        enemy_turn();
+        if $G.hp <= 0 { stop; }
+        $B.barrier = $B.barrier and random(1, 6) != 1;
+    }
+    $result = $B.over;
+    if $G.hp <= 0 { $result = "lose"; }
+    else if $B.hp <= 0 { $result = "win"; }
+    if $result == "lose" and get_or($o, "arena", false) { $G.hp = 1; }
+    if $result == "win" {
+        bmsg(tN() + " is defeated!");
+        for each $d from 1 to 10 { $B.dis = $d; render_battle(0); nap(0.04); }
+        $B.dis = 0;
+        $xp = $m.xp; $gold = $m.gold + (if $m.boss then 0 else random(0, floor($m.gold / 4)));
+        $G.gold += $gold; $G.kills += 1;
+        bmsg("<N> gains " + commas($xp) + " experience and " + commas($gold) + " gold!");
+        if not $m.boss and random(1, 12) == 1 { give_item("herb"); bmsg(tN() + " dropped a Moon Herb!"); }
+        gain_xp($xp);
+    } else if $result == "lose" {
+        if get_or($o, "arena", false) { bmsg("<N> is carried out of the ring..."); $G.hp = max(1, $G.hp); }
+        else { bmsg("<N> has fallen..."); defeat_sequence(); }
+    }
+    cycle_reset();
+    $SCENE = $prevscene;
+    return $result;
+}
+
+# thou art dead: the hero wakes up in the last town, a bit poorer
+function defeat_sequence {
+    for each $k from 1 to 6 {
+        for each $j from 1 to 48 { for each $i from 1 to 80 { $c = $PX[$j][$i]; $PX[$j][$i] = if $k > 4 then 1 else $DK1[$c]; } }
+        blit(); fill_cells(1, 1, 80, 24, "on #300000"); draw_screen(); nap(0.1);
+    }
+    $lost = floor($G.gold / 2);
+    $G.gold -= $lost;
+    $G.hp = max_hp(); $G.mp = max_mp();
+    if $G.mode != "foot" { $G.mode = "foot"; bring_skiff_home(); }      # the skiff drifts to the coast near where you wake up
+    clear_screen("white on #000000");
+    center_text(10, "T H O U   A R T   D E A D", "bold #ff4a4a on #000000");
+    center_text(12, "...but heroes are very stubborn.", "#8a8aa8 on #000000");
+    draw_screen(); nap(1.6);
+    $h = $AREAS[$G.home];
+    load_area($G.home, $h.start[1], $h.start[2]);
+    $G.retarea = "world"; $G.retx = lm_of($G.home).x; $G.rety = lm_of($G.home).y;
+    present_field(0, 0, 1);
+    note("<N> woke up in " + $h.name + ". A kindly healer fixed him up, and charged " + commas($lost) + " gold for it. (Half your gold is gone. Ouch.)");
+}
+# ==============================================================================
+#  MENUS: status, items, magic, equipment, shops, inns, saving, the map, and Sir Purrcival's hints
+# ==============================================================================
+$SAVEFILE = "moonblade.sav";
+$SLOTS = ["weapon", "armor", "shield", "helm"];
+$SLOT_NAMES = {weapon: "WEAPON"; armor: "ARMOUR"; shield: "SHIELD"; helm: "HELMET"};
+
+function time_text { $m = floor($G.seconds / 60); return floor($m / 60) + "h " + pad_left($m % 60, 2, "0") + "m"; }
+function main_menu {
+    $cur = 1;
+    while true {
+        $labels = ["STATUS", "ITEMS", "MAGIC", "EQUIP"];
+        if $G.stage >= 1 { add "ASK PURRCIVAL" to $labels; }      # (the cat has to be met first, at the sword in the stone)
+        add "WORLD MAP" to $labels; add "SAVE GAME" to $labels; add "QUIT GAME" to $labels;
+        $c = menu(54, 1, 25, $labels, "MENU", $cur);
+        if $c == 0 { return nothing; }
+        $cur = $c;
+        $pick = $labels[$c];
+        if $pick == "STATUS" { show_status(); }
+        else if $pick == "ITEMS" { item_menu(); }
+        else if $pick == "MAGIC" { magic_menu(); }
+        else if $pick == "EQUIP" { equip_menu(); }
+        else if $pick == "ASK PURRCIVAL" { cat_hint(); }
+        else if $pick == "WORLD MAP" { world_map(); return nothing; }
+        else if $pick == "SAVE GAME" { save_game(); note("Your adventure has been saved."); }
+        else if $pick == "QUIT GAME" { if ask_yes_no("Really quit? (Unsaved adventures are lost to the void.)") { $G.quit = true; return nothing; } }
+        if get_or($G, "quit", false) { return nothing; }
+    }
+}
+function show_status {
+    window(10, 1, 60, 22);
+    text_at(12, 1, " " + uppercase($G.name) + "'S STATUS ", $S_NAME);
+    $next = if $G.level >= 30 then 0 else xp_need($G.level + 1) - $G.xp;
+    $rows = [["LEVEL", $G.level], ["EXPERIENCE", commas($G.xp)], ["TO NEXT LEVEL", commas($next)], ["HIT POINTS", $G.hp + " / " + max_hp()], ["MAGIC POINTS", $G.mp + " / " + max_mp()],
+             ["STRENGTH", hero_atk()], ["DEFENCE", hero_def()], ["AGILITY", hero_agi()], ["GOLD", commas($G.gold)], ["MONSTERS BEATEN", $G.kills], ["TIME PLAYED", time_text()]];
+    for each $i from 1 to length($rows) by 1 {
+        text_at(13, 2 + $i, pad_right($rows[$i][1], 18), $S_DIM);
+        text_at(32, 2 + $i, text($rows[$i][2]), "bold white on #0e1342");
+    }
+    for each $i from 1 to 4 {
+        text_at(13, 15 + $i, pad_right($SLOT_NAMES[$SLOTS[$i]], 9), $S_DIM);
+        text_at(23, 15 + $i, item_name($G.equip[$SLOTS[$i]]), $S_WIN);
+    }
+    text_at(13, 20, "MOON SHARDS", $S_DIM);
+    for each $i from 1 to 5 { text_at(25 + $i * 3, 20, if $i <= $G.shards then "◆" else "◇", if $i <= $G.shards then "bold #8ab8ff on #0e1342" else "#3a4278 on #0e1342"); }
+    text_at(30, 22, "press any key", $S_DIM);
+    draw_screen();
+    wait_confirm_any();
+    redraw_scene();
+}
+function wait_confirm_any { if $SCRIPTED { return nothing; } $k = get_key(); }
+function item_menu {
+    while true {
+        $ids = for each $id in keys($G.items) where contains(["heal", "mp", "tool"], $ITEMS[$id].kind) give $id;
+        if length($ids) == 0 { note("You aren't carrying anything useful. Just a lot of pockets."); return nothing; }
+        $lines = for each $id in $ids give pad_right($ITEMS[$id].name, 20) + "x" + $G.items[$id];
+        $hints = for each $id in $ids give $ITEMS[$id].desc;
+        $c = menu(40, 3, 33, $lines, "ITEMS", 1, $hints);
+        if $c == 0 { return nothing; }
+        $id = $ids[$c];
+        $it = $ITEMS[$id];
+        if $it.kind == "heal" {
+            if $G.hp >= max_hp() { note("<N> is already in perfect health."); }
+            else { take_item($id); heal_hp($it.power); note("<N> uses the " + $it.name + ". HP is restored!"); }
+        } else if $it.kind == "mp" {
+            if $G.mp >= max_mp() { note("<N> already feels full of magic."); }
+            else { take_item($id); heal_mp($it.power); note("<N> uses the " + $it.name + ". MP is restored!"); }
+        } else if $id == "holywater" {
+            take_item($id); $G.repel = 100; note("<N> sprinkles Holy Water. Weak monsters will keep their distance for a while. (It smells like a spa.)");
+        } else if $id == "whistle" {
+            if call_skiff() { return nothing; }
+        } else if $id == "feather" {
+            if warp_home() { take_item($id); return nothing; }
+        } else { note("You can't use that right now. (" + $it.desc + ")"); }
+    }
+}
+function warp_home {
+    if $A.kind == "dungeon" { note("The magic fizzles. You're too deep underground for that! Try leaving the dungeon first."); return false; }
+    if $A.kind == "interior" { note("Not indoors! You'd bonk your head on the ceiling."); return false; }
+    $h = $AREAS[$G.home];
+    note("<N> is whisked away in a swirl of sparkles!");
+    fade_out();
+    if $G.mode != "foot" { $G.mode = "foot"; bring_skiff_home(); }      # the skiff sails itself to the coast by your new home
+    $G.retarea = "world"; $G.retx = lm_of($G.home).x; $G.rety = lm_of($G.home).y;
+    load_area($G.home, $h.start[1], $h.start[2]);
+    present_field(0, 0, 1);
+    return true;
+}
+function magic_menu {
+    while true {
+        $ids = spells_known();
+        if length($ids) == 0 { note("<N> doesn't know any magic yet. (Spells are learned as you grow stronger.)"); return nothing; }
+        $lines = for each $id in $ids give pad_right($SPELLS[$id].name, 17) + pad_left($SPELLS[$id].mp, 2) + " MP";
+        $hints = for each $id in $ids give $SPELLS[$id].desc;
+        $c = menu(40, 3, 30, $lines, "MAGIC", 1, $hints);
+        if $c == 0 { return nothing; }
+        $id = $ids[$c]; $sp = $SPELLS[$id];
+        if $G.mp < $sp.mp { note("Not enough MP!"); }
+        else if $sp.kind == "heal" {
+            if $G.hp >= max_hp() { note("<N> is already in perfect health."); }
+            else { $G.mp -= $sp.mp; heal_hp(if $sp.power >= 9999 then 9999 else $sp.power + $G.level * 3); note("<N> casts " + uppercase($sp.name) + ". HP is restored!"); }
+        } else if $sp.kind == "warp" { if $A.kind != "dungeon" and $A.kind != "interior" { $G.mp -= $sp.mp; warp_home(); return nothing; } else { note("That can only be cast outdoors."); } }
+        else if $sp.kind == "exit" {
+            if $A.kind == "dungeon" {
+                $G.mp -= $sp.mp; note("<N> casts SKEDADDLE and vanishes with a very small 'pop'!");
+                $e = lm_of($DUN[$A.dun].exit); $G.retarea = "world"; $G.retx = $e.x; $G.rety = $e.y;
+                leave_area(); return nothing;
+            } else { note("There's nothing to skedaddle from. (That's a dungeon spell.)"); }
+        } else { note("That spell is only for battle."); }
+    }
+}
+function equip_menu {
+    while true {
+        $lines = for each $s in $SLOTS give pad_right($SLOT_NAMES[$s], 8) + item_name($G.equip[$s]);
+        $c = menu(30, 3, 42, $lines, "EQUIP", 1);
+        if $c == 0 { return nothing; }
+        $slot = $SLOTS[$c];
+        $own = for each $id in keys($G.items) where $ITEMS[$id].kind == $slot give $id;
+        $opts = $own;
+        if $slot == "shield" or $slot == "helm" { insert "" into $opts at 1; }
+        if length($opts) == 0 { note("<N> has nothing to put there."); }
+        else {
+            $lines2 = for each $id in $opts give (if $id == "" then "(take it off)" else pad_right($ITEMS[$id].name, 24) + (if $slot == "weapon" then "ATK +" else "DEF +") + $ITEMS[$id].power) + (if $G.equip[$slot] == $id then "  E" else "");
+            $pick = menu(30, 9, 46, $lines2, $SLOT_NAMES[$slot], 1);
+            if $pick > 0 {
+                $G.equip[$slot] = $opts[$pick];
+                note("<N> now wears: " + item_name($opts[$pick]) + ".   Strength " + hero_atk() + ", Defence " + hero_def() + ".");
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------- shops and inns
+function shop $name, $stock {
+    say($name, "Welcome, welcome! Take a look around. Everything is lovingly priced.");
+    while true {
+        $c = menu(2, 1, 20, ["BUY", "SELL", "LEAVE"], $name, 1);
+        if $c == 0 or $c == 3 { say($name, "Come back soon, and bring friends! Or at least gold."); return nothing; }
+        if $c == 1 {
+            while true {
+                $lines = for each $id in $stock give pad_right($ITEMS[$id].name, 22) + pad_left(commas($ITEMS[$id].price), 7) + " G";
+                $hints = for each $id in $stock give $ITEMS[$id].desc + (if contains(["weapon", "armor", "shield", "helm"], $ITEMS[$id].kind) then "  (" + (if $ITEMS[$id].kind == "weapon" then "ATK +" else "DEF +") + $ITEMS[$id].power + ", you have " + commas($G.gold) + " G)" else "  (you have " + commas($G.gold) + " G)");
+                $p = menu(2, 4, 40, $lines, "BUY", 1, $hints);
+                if $p == 0 { stop; }
+                $id = $stock[$p]; $it = $ITEMS[$id];
+                if $G.gold < $it.price { say($name, "Hmm. You seem to be short of gold. That's okay! It's a common condition."); }
+                else if ask_yes_no("The " + $it.name + " costs " + commas($it.price) + " gold. Buy it?") {
+                    $G.gold -= $it.price; give_item($id);
+                    say($name, "Splendid! Pleasure doing business.");
+                    if contains(["weapon", "armor", "shield", "helm"], $it.kind) and $G.equip[$it.kind] != $id and $it.power > item_power($G.equip[$it.kind]) {
+                        if ask_yes_no("Equip the " + $it.name + " right away?") { $G.equip[$it.kind] = $id; }
+                    }
+                }
+            }
+        } else if $c == 2 {
+            while true {
+                $worn = [$G.equip.weapon, $G.equip.armor, $G.equip.shield, $G.equip.helm];
+                $ids = for each $id in keys($G.items) where $ITEMS[$id].price > 0 and (has_item($id) > 1 or not contains($worn, $id)) give $id;
+                if length($ids) == 0 { say($name, "You've got nothing I can buy. Maybe sell your sense of humour? ...No? Okay."); stop; }
+                $lines = for each $id in $ids give pad_right($ITEMS[$id].name, 22) + "x" + pad_right($G.items[$id], 3) + pad_left(commas(floor($ITEMS[$id].price / 2)), 6) + " G";
+                $p = menu(2, 4, 44, $lines, "SELL", 1);
+                if $p == 0 { stop; }
+                $id = $ids[$p]; $gold = floor($ITEMS[$id].price / 2);
+                if ask_yes_no("I'll give you " + commas($gold) + " gold for a " + $ITEMS[$id].name + ". Deal?") { take_item($id); $G.gold += $gold; say($name, "Sold! You drive a hard bargain."); }
+            }
+        }
+    }
+}
+function inn $name, $price {
+    say($name, "Welcome! A bed for the night is " + $price + " gold. Breakfast is included, regret is extra.");
+    if not ask_yes_no("Stay the night for " + $price + " gold?") { say($name, "Sweet dreams anyway! ...from a distance."); return nothing; }
+    if $G.gold < $price { say($name, "Oh dear, your purse is lighter than a feather. I can't give you a room for free. The bed would get ideas."); return nothing; }
+    $G.gold -= $price;
+    fade_out();
+    clear_screen("white on #000000");
+    center_text(12, "z z z . . .", "#6a78c8 on #000000"); draw_screen(); nap(1.4);
+    $G.hp = max_hp(); $G.mp = max_mp();
+    present_field(0, 0, 1);
+    say($name, "Good morning, <N>! You look fantastic. HP and MP are all restored.");
+    if ask_yes_no("Would you like to save your adventure?") { save_game(); note("Your adventure has been saved."); }
+}
+
+# ---------------------------------------------------------------- saving and loading
+function save_game {
+    $lines = [];
+    for each $k in keys($G) {
+        $v = $G[$k]; $t = type_of($v);
+        if $t == "dictionary" {
+            if length($v) == 0 { add "e|" + $k to $lines; }
+            for each $s in keys($v) { add "d|" + $k + "|" + $s + "|" + type_of($v[$s]) + "|" + $v[$s] to $lines; }
+        } else if $t != "nothing" { add "s|" + $k + "|" + $t + "|" + $v to $lines; }
+    }
+    write_lines($SAVEFILE, $lines);
+}
+function parse_value $type, $text {
+    if $type == "number" { return number($text); }
+    if $type == "boolean" { return $text == "true"; }
+    return $text;
+}
+function load_game {
+    global $G;
+    if not file_exists($SAVEFILE) { return false; }
+    $g = {};
+    for each $line in read_lines($SAVEFILE) {
+        $p = split($line, "|");
+        if $p[1] == "s" { $g[$p[2]] = parse_value($p[3], $p[4]); }
+        else if $p[1] == "e" { $g[$p[2]] = {}; }
+        else if $p[1] == "d" {
+            if not contains(keys($g), $p[2]) { $g[$p[2]] = {}; }
+            $g[$p[2]][$p[3]] = parse_value($p[4], $p[5]);
+        }
+    }
+    $G = $g;
+    repair_skiff();      # (saves from before the skiff was always tracked get it back, and a whistle)
+    return true;
+}
+
+# ---------------------------------------------------------------- the world map
+function map_colour $ch { return $TART[$ch][2][2]; }
+function world_map {
+    px_clear(1);
+    for each $py from 1 to 48 { for each $mx from 1 to 72 {
+        $ch = $WORLD[$py * 2 - 1][$mx * 2 - 1];
+        for each $q in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+            $c2 = $WORLD[$py * 2 - 1 + $q[2]][$mx * 2 - 1 + $q[1]];
+            if contains($LANDMARK_TILES, $c2) { $ch = $c2; }
+        }
+        px_put($mx + 4, $py, map_colour($ch));
+    } }
+    for each $l in $LMS {
+        if flag("seen:" + $l.id) { px_rect(floor($l.x / 2) + 3, floor($l.y / 2), 3, 3, $LEG["w"]); px_put(floor($l.x / 2) + 4, floor($l.y / 2) + 1, $LEG["r"]); }
+    }
+    $shown = 0;
+    while true {
+        $blink = $shown % 2 == 0;
+        $hx = floor($G.x / 2) + 4; $hy = floor($G.y / 2) + 1;
+        if $A.kind != "world" { $e = $G.retx; $hx = floor($G.retx / 2) + 4; $hy = floor($G.rety / 2) + 1; }
+        px_rect($hx - 1, $hy - 1, 3, 3, if $blink then $LEG["y"] else $LEG["r"]);
+        blit();
+        fill_cells(1, 1, 22, 1, "bold #ffd84a on #0e1342"); text_at(2, 1, "THE WORLD OF LUMERIA", "bold #ffd84a on #0e1342");
+        for each $l in $LMS { if flag("seen:" + $l.id) { text_at(floor($l.x / 2) + 6, floor($l.y / 4) + 1, $l.name, "bold white on #000000"); } }
+        text_at(2, 24, " press any key ", "#c8d0ff on #0e1342");
+        draw_screen();
+        if $SCRIPTED { return nothing; }
+        $k = get_key(0.4);
+        if $k != "" { return nothing; }
+        $shown += 1;
+    }
+}
+
+# ---------------------------------------------------------------- Sir Purrcival, the cat who knows (nearly) everything
+function hint_text {
+    $s = $G.stage;
+    if $s == 0 { return "Go and pull that sword from the stone in the middle of the village. Everyone's watching. No pressure."; }
+    if $s == 1 { return "Merrin told you to see King Bartholomew in Starhaven Castle. Follow the road north from Pebblebrook. The King is the one with the crown and the snacks."; }
+    if $s == 2 { return "The King wants you to look into Gloopy Grotto, a cave east of Starhaven. Bring herbs. Slimes are surprisingly pushy."; }
+    if $s == 3 { return "Head west from Starhaven into the Greenwood and find the outlaw camp of Merrywood. Rook Starfinder knows about the next shard."; }
+    if $s == 4 { return "Win Rook's archery test in Merrywood, then storm Sherwood Keep to the north. The Sheriff has a shard, and probably a nasty temper."; }
+    if $s == 5 {
+        $left = [];
+        if not flag("shard_storm") { add "the Serpent Temple on the north coast (go by skiff, then walk to Steelhold)" to $left; }
+        if not flag("shard_star") { add "the Sunken Starship in the eastern desert" to $left; }
+        return "Rook's skiff is waiting on the coast near Merrywood. Shards remain at " + join($left, " and ") + ". Mind your level: the east is rough.";
+    }
+    if $s == 6 { return "You have four shards. The Time Observatory in the south-east scraplands has a gate to the past, where the fifth shard waits."; }
+    if $s == 7 { return "Five shards! Take them to Sorceress Aurora in Castle Gloomskull, far in the snowy north-east. She can fix the Moonblade."; }
+    if $s == 8 { return "The Moonblade is whole and your skiff can fly! Sail to the stormy floating rock in the north: Skullmoon Keep. Lord Vexor won't beat himself."; }
+    return "You did it. Go outside. Eat a sandwich. Maybe pet a cat. A cat. Any cat. Preferably me.";
+}
+function cat_hint {
+    say("Sir Purrcival", fmt("Mrrow! " + hint_text()));
+    if $G.stage >= 2 and $G.stage < 9 { $adv = (if $G.stage <= 3 then 6 else if $G.stage == 4 then 9 else if $G.stage == 5 then 15 else if $G.stage <= 7 then 22 else 27);
+        if $G.level < $adv { say("Sir Purrcival", "Also: you're level " + $G.level + ". I'd feel safer at around level " + $adv + " for what's ahead. Just saying. Meow."); } }
+}
+# ==============================================================================
+#  THE STORY: who says what, the bosses, the time gate, the mini-games and the ending
+# ==============================================================================
+mon("bonescout", "Bone Scout", "skeleton", "#f4f4f4", "#e0e0e0", "#b0b0c0", "#f4f4f4", "none", 11, 7, 1, 6, 6, 4, "");
+
+function shard_scene $name, $text {
+    for each $k from 1 to 6 { px_clear(if $k % 2 == 1 then $LEG["w"] else $LEG["c"]); blit(); draw_screen(); nap(0.06); }
+    $G.shards += 1;
+    present_field(0, 0, 1);
+    note("*** <N> got the " + uppercase($name) + " SHARD! ***  " + $text);
+}
+function check_stage { if $G.stage == 5 and flag("shard_storm") and flag("shard_star") { $G.stage = 6; } }
+function sleep_for $s { nap($s); }
+
+# ---------------------------------------------------------------- the sword in the stone (the very beginning)
+function stone_event {
+    if $G.stage > 0 { note("An empty stone with a crack down the middle. It looks smug."); return nothing; }
+    if flag("stone_hint") { } else { note("The Sword in the Stone. It has been stuck here for 300 years. Every villager has tried. Even the goat tried. Twice."); set_flag("stone_hint"); }
+    if not ask_yes_no("Grab the hilt and give it a pull?") { return nothing; }
+    say("<N>", "Hnnnnnnngh!");
+    say("", "...");
+    say("<N>", "HNNNNNNNNNNNGGGH!!");
+    for each $k from 1 to 8 { px_clear(if $k % 2 == 1 then $LEG["w"] else $LEG["c"]); blit(); draw_screen(); nap(0.05); }
+    set_tile(15, 5, ")");
+    present_field(0, 0, 1);
+    set_flag("hilt");
+    say("", "*** SHLINNNK! ***");
+    say("Elder Bramble", "It... it came OUT! It actually came out! Somebody tell the goat!");
+    note("<N> is holding... a hilt. Just a hilt. A glowing silver hilt with no blade. The blade seems to be missing. Possibly still in the stone. Possibly lost in 1987.");
+    say("Tuck", "That's a very short sword, <N>.");
+    say("<N>", "...It's not finished. I think it's waiting for something.");
+    say("???", "Mrrrow. Correct. Greetings, Chosen One.");
+    note("A small orange cat has jumped onto the stone. It is looking at <N> with the patience of someone who has waited a thousand years for a bus.");
+    say("Sir Purrcival", "I am Sir Purrcival, Knight of the Round Table. Yes, I'm a cat. No, I don't want to talk about it. I'll be accompanying you. Mostly on your shoulder.");
+    say("<N>", "The cat TALKS?!");
+    say("Sir Purrcival", "Only to people who pull swords. Everyone else hears 'mrrow'. It's very efficient.");
+    say("", "CLATTER! CLATTER! CLATTER!");
+    note("Skeletons burst into the plaza, waving forks and rusty spoons. A Bone Scout leaps forward!");
+    battle("bonescout", {intro: ["A Bone Scout clatters up with a rusty fork!", "\"The Moonbreaker wants that hilt!\" it rattles. \"Hand it over, farm kid!\""], bg: "plains"});
+    present_field(0, 0, 1);
+    say("Bone Scout", "(it collapses in a pile of bones) ...Ow. That's not fair. I'm just a scout.");
+    $G.stage = 1;
+    present_field(0, 0, 1);
+    say("Merrin", "SORRY I'M LATE! The bus was cancelled. Again.");
+    say("Merrin", "I am Merrin, hermit, wizard, and part-time bus rider. <N>! You pulled the Moonblade hilt! I have waited my whole life for this. And a lot of my lunch breaks.");
+    say("Merrin", "Long ago, the Moon was shattered into five Moon Shards by the wicked Lord Vexor the Moonbreaker. He has a skull for a face and a fortress in the sky. He also has a very dramatic laugh.");
+    say("Merrin", "Gather the five shards, and the hilt will become the legendary Moonblade! Vexor has also captured Princess Zara of Starhaven. Don't worry, she's probably fine. She's very capable.");
+    say("Merrin", "Go to Starhaven Castle, north along the road. Tell the King I sent you. He owes me a pie.");
+    give_item("herb", 3);
+    note("Merrin gave <N> three Moon Herbs. \"For the road! They taste terrible. That is how you know they work.\"");
+    say("Sir Purrcival", "Right! Adventure! I'll supervise. From a safe distance. On your shoulder. Mrrow.");
+}
+
+# ---------------------------------------------------------------- talking: the people with something to say
+function story_talk $n {
+    $s = $n.special;
+    $who = $n.name;
+    if $s == "shop" { shop($n.name, $n.stock); return nothing; }
+    if $s == "inn" { inn($n.name, $n.price); return nothing; }
+    if $s == "pebble_elder" {
+        if $G.stage == 0 { say_lines($who, ["Welcome to Sword Pulling Day! Every year we all line up and try to pull the sword from the stone. It is our proudest tradition.", "In 300 years, nobody has done it. It's less a ceremony and more a long, sad stretch. Go on, <N>. Give it a try. Everybody's got to."]); }
+        else { say_lines($who, ["My knees ache and my heart is full. The sword came out! Do you know how long I've been waiting to say 'I told you so'? I didn't tell anyone anything."]); }
+    }
+    else if $s == "merrin_peb" {
+        if $G.stage == 1 { say_lines($who, ["Starhaven Castle is north along the road. The King is a good sort. A bit... snacky.", "If your HP gets low, Aunt Pip's soup is a miracle. Or use the inn. Or the hedge. I wouldn't recommend the hedge."]); }
+        else if $G.stage == 2 { say_lines($who, ["The first Moon Shard is in Gloopy Grotto, south-east of Starhaven. It's full of slimes. Wear something you can wash."]); }
+        else { say_lines($who, ["I've got a very well-earned vacation planned. In a desert. Where nobody finds me. Good luck, <N>!"]); }
+    }
+    else if $s == "pip" {
+        say($who, "<N>, you look pale! Sit, sit. Eat. There's soup. It's a very patient soup, it'll wait.");
+        $G.hp = max_hp(); $G.mp = max_mp();
+        note("Aunt Pip's soup restored all of <N>'s HP and MP. It tasted like home, plus a little too much pepper.");
+        if $G.stage >= 1 and not flag("pip_gift") { set_flag("pip_gift"); give_item("holywater", 2); say($who, "And take these two bottles of Holy Water. It keeps the little monsters away. Don't drink it. Your uncle did. Once."); note("Aunt Pip gave <N> two bottles of Holy Water."); }
+    }
+    else if $s == "king" { king_talk(); }
+    else if $s == "rook" { rook_talk(); }
+    else if $s == "archery" { archery_talk(); }
+    else if $s == "gorn" { gorn_talk(); }
+    else if $s == "arena" { arena_talk(); }
+    else if $s == "slots" { slots_game(); }
+    else if $s == "prof" {
+        if $G.stage < 6 { say_lines($who, ["Ah, a visitor! I am Professor Cogsworth, expert on time, clocks and the Observatory south-east of here.", "The great Time Gate sleeps. Four Moon Shards will wake it. Come back when your hilt is humming. Do you like clocks? Everyone says no. It's very lonely."]); }
+        else { say_lines($who, ["Four shards! Wonderful! The Time Gate will work. It leads to the Age of Legends, a thousand years ago, when the fifth shard was hidden.", "A word of advice: do NOT touch anything in the past. Especially not the butterflies. ...Okay, you can touch the butterflies. They're fine. I just like saying that."]); }
+    }
+    else if $s == "hop" { hop_talk(); }
+    else if $s == "merrin_oasis" {
+        if $G.stage < 6 { say_lines($who, ["Shh. I'm on vacation. I'm pretending to be a very old rock. You're doing great, <N>. Four shards will open the Time Gate in the scraplands. Don't tell anyone I'm here.", "(I only look like I'm doing nothing. I'm actually doing nothing, very strategically.)"]); }
+        else { say_lines($who, ["Time travel! Marvellous! Remember: whatever you do in the past, it already happened. Which means you were always going to be wonderful. ...Or the other thing."]); }
+    }
+    else if $s == "aurora" { aurora_talk(); }
+    else if $s == "percival" { percival_talk(); }
+    else if $s == "lady" { lady_talk(); }
+}
+
+function king_talk {
+    $who = "King Bartholomew";
+    if $G.stage == 1 {
+        say_lines($who, ["Ah! The sword-puller! Come in, come in! I'm King Bartholomew the Bold. (The Bold is a title. I'm actually quite nervous.)",
+            "Lord Vexor the Moonbreaker has kidnapped my daughter, Princess Zara, and is hunting the Moon Shards. He has a skull for a face, a fortress in the sky, and a very large cape.",
+            "The five Moon Shards will make your hilt whole again. The first is hidden in Gloopy Grotto, south-east of here. It is packed with slimes. Be careful. Slimes are... bouncy."]);
+        $G.gold += 120; give_item("cap"); give_item("brasskey"); give_item("herb", 3);
+        note("The King gave <N> 120 gold, a Leather Cap, a Brass Key and three Moon Herbs. \"The key opens... something. Probably the treasury. We lost the treasury. Mostly the key.\"");
+        say($who, "Go forth, hero! Bring back my daughter, or at least a very good story.");
+        $G.stage = 2;
+    } else if $G.stage == 9 { say_lines($who, ["You saved the Moon, my daughter, AND the kingdom. I'm declaring a holiday! It's called 'Day'. Just 'Day'. I'll think of something better."]); }
+    else { say_lines($who, ["Ah, <N>! Any word from the Moon Shards? No? Take your time, take your time. Have a snack, there are three on the table.", hint_text()]); }
+    if ask_yes_no("Shall I record your heroic deeds in the Great Book?") { save_game(); note("The King wrote down your deeds in the Great Book. It took a while. He kept adding adjectives."); }
+}
+
+function rook_talk {
+    $who = "Rook Starfinder";
+    if $G.stage <= 3 {
+        say_lines($who, ["Well, well! A stranger with a glowing hilt and a cat! I'm Rook Starfinder, captain of the Merry Marauders. We steal from the rich, give to the poor, and keep a modest handling fee.",
+            "You want to know about Moon Shards? Sherwood Keep, north of here, holds one. The Sheriff, Skrag, is guarding it. He taxes our acorns. ACORNS.",
+            "But first: prove you can aim. Beat the Archery Master at the range, then I'll talk. Nobody storms a keep with a bad eye."]);
+        if flag("arch_won") { say($who, "...Wait, you already beat the Archery Master?! Cheeky! Then go! Sherwood Keep is north of the camp."); $G.stage = max($G.stage, 4); }
+    } else if $G.stage == 4 { say_lines($who, ["Sherwood Keep is north of the camp, past the big oak. Watch for guards, and for Skrag's badge. He's very proud of his badge."]); }
+    else { say_lines($who, ["The Rusty Hawk is yours, friend. Treat her kindly! Don't let seagulls on the deck. They get ideas."]); }
+}
+
+function archery_talk {
+    $who = "Archery Master";
+    if flag("arch_won") { say($who, "You beat me fair and square. I'm not crying. It's the wind."); return nothing; }
+    say($who, "Step right up! Three arrows. Hit the bullseye once and the outer ring once, and I'll call you a champion. Miss, and I'll call you... 'Sir Miss-a-lot'.");
+    if ask_yes_no("Try the archery test?") {
+        if archery() { set_flag("arch_won"); say($who, "WHAT?! You're a natural! Go tell Rook. He'll fall off his chair."); if $G.stage == 3 { $G.stage = 4; } }
+        else { say($who, "Ha! Better luck next time, Sir Miss-a-lot!"); }
+    }
+}
+
+function archery {
+    $points = 0;
+    for each $arrow from 1 to 3 {
+        $speed = 0.35 + $arrow * 0.12; $t = 0; $shot = false; $y = 24;
+        while not $shot {
+            $t += 1;
+            $y = 24 + round(sin($t * $speed) * 20);
+            px_clear($LEG["g"]);
+            px_rect(1, 1, 80, 26, $LEG["u"]);
+            px_rect(1, 26, 80, 3, $LEG["G"]);
+            px_rect(60, 8, 4, 36, $LEG["T"]);
+            disc(62, 24, 6, $LEG["w"]); disc(62, 24, 4, $LEG["r"]); disc(62, 24, 2, $LEG["y"]);
+            px_rect(56, $y - 1, 3, 3, $LEG["k"]); px_rect(54, $y, 7, 1, $LEG["k"]); px_rect(57, $y - 3, 1, 7, $LEG["k"]);
+            px_rect(8, 22, 3, 4, $LEG["t"]);
+            blit();
+            text_at(2, 1, " ARCHERY - arrow " + $arrow + " of 3 -  press SPACE when the cross is on the target ", "bold #ffd84a on #0e1342");
+            text_at(2, 24, " points: " + $points + "  (bullseye = 3, outer ring = 1) ", $S_WIN);
+            draw_screen();
+            $k = get_key(0.05);
+            if $SCRIPTED { $shot = true; }
+            if is_confirm($k) { $shot = true; }
+        }
+        $off = abs($y - 24);
+        for each $x from 12 to 56 by 6 { px_rect($x, 24, 6, 1, $LEG["x"]); blit(); draw_screen(); nap(0.02); }
+        if $off <= 2 { $points += 3; text_at(30, 12, " BULLSEYE! ", "bold #ffd84a on #0e1342"); }
+        else if $off <= 5 { $points += 1; text_at(30, 12, " hit! ", "bold white on #0e1342"); }
+        else { text_at(30, 12, " MISS... ", "bold #ff7a7a on #0e1342"); }
+        draw_screen(); nap(0.9);
+    }
+    return $points >= 4;
+}
+
+function gorn_talk {
+    $who = "Gorn the Unwashed";
+    say($who, "HAR! A small one with a shiny stick! I am Gorn the Unwashed! I haven't washed since the First War. It was a great war. We lost to a pond.");
+    if flag("gorn_done") { say($who, "You know the sacred answer. Now go crush things! Or soup. I'm flexible."); return nothing; }
+    say($who, "Answer me, small one! WHAT... is best in life?");
+    $c = menu(30, 8, 36, ["To crush your enemies, see them driven before you", "Soup", "Long walks on the beach"], "WHAT IS BEST IN LIFE?", 1);
+    if $c == 1 { say($who, "CORRECT! The correct answer, spoken by a small one! Take this gold, and my respect."); $G.gold += 200; note("Gorn gave <N> 200 gold. He also tried to hug <N>. It was like being hugged by a very friendly wardrobe."); set_flag("gorn_done"); }
+    else if $c == 2 { say($who, "...Also correct! SOUP IS GOOD! Take this gold!"); $G.gold += 150; note("Gorn gave <N> 150 gold and a spoonful of soup. <N> accepted the soup. It was delicious."); set_flag("gorn_done"); }
+    else { say($who, "...Weak. But I admire your honesty. Come back when you've crushed something."); }
+}
+
+function arena_talk {
+    $who = "Arena Master Brak";
+    say($who, "WELCOME TO THE GRAND ARENA! Three fights in a row, no healing between, glory at the end! Entry is 50 gold. Last of the champions got a bear hug and a coupon.");
+    if not ask_yes_no("Enter the Grand Arena for 50 gold?") { say($who, "COWARD! ...I mean, come back anytime! We're open late."); return nothing; }
+    if $G.gold < 50 { say($who, "No gold, no glory! That's the policy. Also on the sign."); return nothing; }
+    $G.gold -= 50;
+    $names = ["Round 1: THE MOUNTAIN TROLL!", "Round 2: THE AXE SKELETON!", "FINAL ROUND: THE ROCK BITER!"];
+    $ids = ["troll", "axeskel", "rockbiter"];
+    for each $i from 1 to 3 {
+        $r = battle($ids[$i], {arena: true, bg: "mountain", intro: [$names[$i], "The crowd goes wild! (Mostly with stew.)"]});
+        if $r != "win" { present_field(0, 0, 1); say($who, "Ha ha! You fought bravely! Well... you fought. Please come again. We have bandages."); return nothing; }
+    }
+    present_field(0, 0, 1);
+    say($who, "UNBELIEVABLE! A NEW CHAMPION OF THE GRAND ARENA! THE CROWD IS ON ITS FEET! (Some of them were already standing.)");
+    if not flag("arena_won") { set_flag("arena_won"); give_item("furs"); note("<N> won the Barbarian Furs! (They smell like a wet dog who has seen things.)"); }
+    else { $G.gold += 300; note("<N> won 300 gold! The crowd chanted a name. It might have been <N>'s. It might have been 'Soup'."); }
+}
+
+function slots_game {
+    $who = "Slot-O-Matic 3000";
+    say($who, "BEEP BOOP! Welcome to the Slot-O-Matic 3000! Three reels, infinite dreams. Match three: big win. Match two: small win. Match none: character building.");
+    $syms = ["MOON", "STAR", "SUN ", "CAT ", "BAR ", " 7  "];
+    while ask_yes_no("Play a round for 20 gold? (You have " + commas($G.gold) + " G.)") {
+        if $G.gold < 20 { say($who, "BZZT. Insufficient gold. May I suggest a part-time job?"); return nothing; }
+        $G.gold -= 20;
+        $r = [random_item($syms), random_item($syms), random_item($syms)];
+        $roll = random(1, 100);
+        if $roll <= 5 { $r = [" 7  ", " 7  ", " 7  "]; } else if $roll <= 16 { $x = random_item($syms); $r = [$x, $x, $x]; } else if $roll <= 40 { $x = random_item($syms); $r = [$x, $x, random_item($syms)]; }
+        window(24, 6, 30, 9);
+        text_at(26, 6, " SLOT-O-MATIC 3000 ", $S_NAME);
+        for each $f from 1 to 12 {
+            for each $i from 1 to 3 { text_at(27 + ($i - 1) * 9, 9, "[ " + (if $f > $i * 3 + 2 then $r[$i] else random_item($syms)) + " ]", "bold white on #0e1342"); }
+            draw_screen(); nap(0.08);
+        }
+        $win = 0;
+        if $r[1] == $r[2] and $r[2] == $r[3] { $win = if $r[1] == " 7  " then 2000 else 400; }
+        else if $r[1] == $r[2] or $r[2] == $r[3] or $r[1] == $r[3] { $win = 40; }
+        if $win > 0 { $G.gold += $win; $G.slotwins += 1; text_at(28, 12, "WIN! +" + $win + " gold!", $S_GOOD); }
+        else { text_at(28, 12, "no luck...", $S_BAD); }
+        draw_screen(); nap(0.9);
+        present_field(0, 0, 1);
+    }
+    say($who, "Thank you for playing! Please spend responsibly. BEEP.");
+}
+
+function hop_talk {
+    $who = "Sir Hopsalot";
+    if flag("hop_done") { say_lines($who, ["Ribbit! My crown is back on my head, and my head is back on my... frog. I'm still a frog, but a well-dressed one."]); return nothing; }
+    if flag("frogcrown") {
+        say_lines($who, ["My CROWN! You found my tiny golden crown in the Hidden Cave! Ribbit! I lost it ten years ago in a game of dice against a mimic.", "Take this shield, brave one! It's the Knight Shield of my order. And a purse of gold. I don't need it. Frogs spend very little."]);
+        give_item("knight"); $G.gold += 500; set_flag("hop_done");
+        note("<N> got the KNIGHT SHIELD and 500 gold from Sir Hopsalot!");
+    } else {
+        say_lines($who, ["Ribbit! Greetings, traveller. I'm Sir Hopsalot, once a mighty knight, now a mighty frog. It's a long story involving a witch and a rude pun.", "I lost my golden crown in the Hidden Cave, south of Pebblebrook. Be warned: the monsters there are very, very large. Come back when you're strong. Ribbit."]);
+    }
+}
+
+# ---------------------------------------------------------------- the bosses and special spots
+function special_floor_event {
+    if $A.kind == "dungeon" {
+        $bid = get_or($DUN[$A.dun].bosses, text($A.floor), "");
+        if $bid != "" {
+            if flag("boss:" + $bid) { return false; }
+            boss_event($bid);
+            return false;
+        }
+        if $A.dun == "lab" {
+            if $G.shards < 4 { note("The Time Gate hums softly, then yawns. 'Four Moon Shards, please,' it seems to say. Sleepy old machine."); return false; }
+            if not ask_yes_no("The Time Gate is swirling with blue light! Step into the past?") { return false; }
+            time_flash();
+            $G.retarea = "lab#2"; $G.retx = $G.x; $G.rety = $G.y;
+            load_area("past", 15, 17);
+            present_field(0, 0, 1);
+            if not flag("visited_past") { set_flag("visited_past"); note("A thousand years ago! The air smells of horses, banners and fewer cell phone towers. (There are none. There are no cell phone towers anywhere. It's a fantasy world.)"); }
+            return true;
+        }
+    }
+    if $A.id == "past" {
+        if ask_yes_no("Go back through the Time Gate to your own time?") { time_flash(); load_area("lab#2", $G.retx, $G.rety); present_field(0, 0, 1); return true; }
+    }
+    return false;
+}
+function time_flash {
+    for each $k from 1 to 10 {
+        for each $j from 1 to 48 { for each $i from 1 to 80 { $PX[$j][$i] = if ($i + $j + $k * 3) % 7 < 3 then $LEG["c"] else (if ($i * $j + $k) % 5 == 0 then $LEG["w"] else $LEG["P"]); } }
+        blit(); draw_screen(); nap(0.07);
+    }
+}
+
+function boss_event $id {
+    $m = $MONS[$id];
+    if $id == "gloopzilla" {
+        $r = battle($id, {bg: "grotto", intro: ["A wet, thundering SPLORT echoes through the cave.", "GLOOPZILLA, KING OF GOO, wobbles in, wearing a crown made of other people's lost keys!", "\"I AM THE KING OF SLIME! BOW BEFORE MY WOBBLE!\""]});
+        if $r != "win" { return nothing; }
+        set_flag("boss:gloopzilla"); set_flag("shard_dawn");
+        present_field(0, 0, 1);
+        say("Gloopzilla", "Blorp. (He melts into a puddle of goo, a golden Moon Shard glittering inside.)");
+        shard_scene("dawn", "The hilt glows warmly! Moon Power is unlocked: choose MOON POWER in battle to transform (costs 8 MP).");
+        say("Sir Purrcival", "Mrrow! That's one! Four more, and you can stop smelling like slime.");
+        if $G.stage < 3 { $G.stage = 3; }
+    } else if $id == "skrag" {
+        $r = battle($id, {bg: "keep", intro: ["Sheriff Skrag stomps in, polishing a very shiny badge.", "\"HALT! In the name of tax! You owe me 400 gold and a handful of acorns!\""]});
+        if $r != "win" { return nothing; }
+        set_flag("boss:skrag"); set_flag("shard_verdant");
+        present_field(0, 0, 1);
+        say("Sheriff Skrag", "Ow. My badge! It's dented! ...Fine, take the shard. I never liked guarding it. It hums at night.");
+        shard_scene("verdant", "The hilt hums a happy tune.");
+        say("Rook Starfinder", "BRAVO! BRAVO, kid! Ha ha! The Merry Marauders are in your debt! And I always pay my debts. Eventually.");
+        say("Rook Starfinder", "Take my skiff, the Rusty Hawk! She's waiting on the coast near Merrywood. She floats, mostly. Sail to the north coast for the Serpent Temple, or east across the strait for the desert.");
+        $sea = sea_by_foot(lm_of("merrywood").x, lm_of("merrywood").y, 60000);
+        if $sea == nothing { $sea = sea_near(lm_of("merrywood").x, lm_of("merrywood").y); }
+        $G.boatx = $sea[1]; $G.boaty = $sea[2];
+        set_flag("skiff");
+        give_item("whistle");
+        $G.stage = 5;
+        note("<N> now has a SKIFF! (Walk onto the boat to board; step onto land to get off. Sailing is bumpy: sea monsters lurk!)");
+        say("Rook Starfinder", "And take this Hawk Whistle. Blow it near water and the Hawk comes running. Or sailing. Whatever boats do. It has saved me from three separate sandbars.");
+        note("<N> got the HAWK WHISTLE! (Use it from the ITEMS menu, outdoors near the sea, if your skiff ever gets lost.)");
+    } else if $id == "gorgoth" {
+        $r = battle($id, {bg: "temple", intro: ["Gorgoth the Serpent Priest rises from a bed of cushions, hissing.", "\"SSSSo! A little ssssword-wielder! You ssshall make an excellent ssssnack!\""]});
+        if $r != "win" { return nothing; }
+        set_flag("boss:gorgoth"); set_flag("shard_storm");
+        present_field(0, 0, 1);
+        say("Gorgoth", "Ssssorry, ssssorry! Take the sssshard! Please don't tell the other snakes I lossst!");
+        shard_scene("storm", "Thunder rumbles faintly inside the hilt.");
+        check_stage();
+        say("Sir Purrcival", "I'm not a fan of snakes. They look like very long noodles with opinions.");
+    } else if $id == "grumble" {
+        $r = battle($id, {bg: "starship", intro: ["A huge robot general rolls out of the shadows, whirring and clanking.", "\"I AM GENERAL GRUMBLEBOLT. I HAVE BEEN GUARDING THIS SHARD FOR 800 YEARS. NOBODY HAS VISITED. I AM VERY BORED. FIGHT ME.\""]});
+        if $r != "win" { return nothing; }
+        set_flag("boss:grumble"); set_flag("shard_star");
+        present_field(0, 0, 1);
+        say("General Grumblebolt", "BZZZT. DEFEAT PROCESSED. ...THANK YOU FOR THE FIGHT. IT WAS THE HIGHLIGHT OF MY CENTURY. TAKE THE SHARD. AND THE SWORD. I DON'T USE IT. I'M A PACIFIST WITH GUNS.");
+        shard_scene("star", "The hilt sparkles like a night sky.");
+        give_item("glow");
+        note("<N> found the GLOWBLADE in the General's armoury! (It's a laser sword. It hums. It's very cool and a little loud.)");
+        check_stage();
+    } else if $id == "nyx" {
+        $r = battle($id, {bg: "fortress", intro: ["The air crackles with dark-purple sparkles.", "MADAME NYX, the Moonbreaker's Dark Magical Menace, spins in with a flourish!", "\"In the name of the Dark Moon... I'll punish you!\""]});
+        if $r != "win" { return nothing; }
+        set_flag("boss:nyx");
+        present_field(0, 0, 1);
+        say("Madame Nyx", "Ugh! My tiara! You've knocked my tiara off! ...Fine. Go ahead. Lord Vexor is upstairs. He's been practising his speech all week. Please don't spoil it.");
+    } else if $id == "vexor" { final_showdown(); }
+}
+
+# ---------------------------------------------------------------- the Age of Legends
+function percival_talk {
+    $who = "Sir Percival";
+    if flag("boss:wyrm") { say_lines($who, ["You've saved Camelot! ...I mean, Lumeria Castle. We don't have names yet. I think a wizard called Vexor did this. I'll curse him in a very dramatic way."]); return nothing; }
+    say_lines($who, ["Stranger! You appear from nowhere, wearing odd clothes and carrying a shining hilt! Are you a wizard? A knight? A very tall merchant?",
+        "The Dread Wyrm, pet of the wicked Vexor, is inside the castle! It ate the drawbridge! The whole drawbridge! We've no way of crossing the moat now!"]);
+    if ask_yes_no("Go and face the Dread Wyrm?") {
+        say($who, "Splendid! I'll... hold your cat. He seems very judgemental.");
+        $r = battle("wyrm", {bg: "legend", intro: ["The castle doors burst open!", "THE DREAD WYRM looms out, trailing smoke and half a drawbridge!", "It roars. Somewhere, a very small bird faints."]});
+        if $r == "win" {
+            set_flag("boss:wyrm"); present_field(0, 0, 1);
+            say($who, "INCREDIBLE! You've beaten the Wyrm single-handed! I'm going to write a song! It will be very long and mostly about myself!");
+            say("Sir Purrcival", "...Hang on. Percival? As in ME? Mrrow? Why do I feel faint and slightly furry?");
+            say($who, "Go to the Lady of the Lake, by the water. She'll know what to do with that shining hilt.");
+        }
+    }
+}
+function lady_talk {
+    $who = "Lady of the Lake";
+    if flag("shard_moon") { say_lines($who, ["Go, brave one! Return to your own time, and tell the Moon I said hello."]); return nothing; }
+    if not flag("boss:wyrm") { say_lines($who, ["I am the Lady of the Lake. If you wish to ask me for a legendary shard, first please deal with that dreadful dragon. It's very loud. I'm trying to hold a lake."]); return nothing; }
+    say_lines($who, ["You have slain the Wyrm! I am the Lady of the Lake, keeper of the last Moon Shard. I've held it for a thousand years. It's heavier than it looks.",
+        "Take it, hero of the future. And tell the cat... Sir Percival... that the curse will wear off in about a thousand years. Give or take. Sorry about the whiskers."]);
+    shard_scene("moon crown", "The last shard! The hilt shines like the full Moon!");
+    set_flag("shard_moon");
+    $G.stage = 7;
+    note("All five Moon Shards are gathered! Now to find Sorceress Aurora at Castle Gloomskull, far in the snowy north-east.");
+}
+
+# ---------------------------------------------------------------- the Moonblade is made whole
+function aurora_talk {
+    $who = "Sorceress Aurora";
+    if $G.stage < 7 { say_lines($who, ["Welcome to Castle Gloomskull, traveller. I am Aurora, guardian of the Moon's last mystery. I can reforge the Moonblade, but I need all five Moon Shards. Come back when you have them all.", "Meanwhile, the castle shop is open. We have tea. Unrelated to the skull."]); return nothing; }
+    if $G.stage == 7 {
+        say_lines($who, ["Five shards! It has been a thousand years! Give me the hilt, <N>. Stand back. Wear sunglasses."]);
+        for each $k from 1 to 14 {
+            px_clear(if $k % 2 == 1 then $LEG["w"] else $LEG["y"]);
+            for each $i from 1 to 30 { px_put(random(1, 80), random(1, 48), $LEG["c"]); }
+            blit(); draw_screen(); nap(0.07);
+        }
+        present_field(0, 0, 1);
+        give_item("moonblade"); $G.equip.weapon = "moonblade"; give_item("moonmail"); give_item("moonshield"); give_item("moonhelm");
+        set_flag("moonform");
+        say($who, "BY THE POWER OF THE MOON! It is done! The Moonblade is whole once more!");
+        note("<N> received the MOONBLADE, and was gifted the MOON MAIL, MOON SHIELD and MOON HELM! Open EQUIP to wear them. (Moon Power is now at its strongest.)");
+        say($who, "And now, your skiff. I've woven Moon Sails for it. It can FLY now! Cross storms, mountains and seas. Even the stormy rock of Skullmoon Keep, where Lord Vexor waits.");
+        set_flag("moonsails");
+        $G.stage = 8;
+        if $G.mode == "boat" { $G.mode = "air"; }
+        note("The skiff can now fly! (Board it by walking onto it. In the air you can cross anything. Step onto a place to land there, or press ENTER on open ground to land anywhere.)");
+        say("Sir Purrcival", "I always said you'd go far. Now you'll go far AND high. Mrrow!");
+    } else { say_lines($who, ["Go and end this, <N>. The Moon believes in you. So do I. So does the cat. (He's very vocal about it.)"]); }
+}
+
+# ---------------------------------------------------------------- Lord Vexor
+function final_showdown {
+    if not flag("boss:vexor1") {
+        say_lines("???", ["Welcome, welcome, WELCOME! To Skullmoon Keep!"]);
+        note("A skull-faced sorcerer in a flowing black cape turns slowly in his throne. Beside him, a cage. Inside, a young woman in a crown is calmly filing her nails. Princess Zara.");
+        say("Lord Vexor", "I am LORD VEXOR, the Moonbreaker! Bringer of Dark! Wearer of Capes! I have waited a thousand years to say this: Behold my evil!");
+        say("Princess Zara", "He's been practising that line all week. Hi, <N>. I've nearly picked the lock. Take your time. Honestly, I'm enjoying this.");
+        say("Lord Vexor", "SILENCE, PRINCESS! ...<N>. I am impressed by your five little shards. So impressed, in fact, that I make you an offer: join me, and I shall give you HALF of the world!");
+        while true {
+            if not ask_yes_no("Lord Vexor offers you half the world. Accept?") { stop; }
+            say("Lord Vexor", "Excellent! WONDERFUL! Wait... really? Nobody ever says yes. I didn't plan for this. Here. Have half the world. It's the left half. It's mostly water and a goat.");
+            say("Princess Zara", "<N>!! Snap out of it! *bonk* (She has bonked you with a candlestick through the bars.) Try again.");
+        }
+        say("Lord Vexor", "No?! Fine! Then you shall DIE, and I shall keep the whole world for myself! Also the goat!");
+        $r = battle("vexor", {bg: "fortress", intro: ["Lord Vexor swirls his cape with enormous drama!", "\"BEHOLD! The power of a thousand dark nights!\""]});
+        if $r != "win" { return nothing; }
+        set_flag("boss:vexor1");
+        present_field(0, 0, 1);
+    }
+    say("Lord Vexor", "NO! IMPOSSIBLE! ...Then I shall use my final trick! I shall absorb the Moon itself!");
+    say("Sir Purrcival", "Oh dear. That's never good. Mrrow.");
+    for each $k from 1 to 12 {
+        px_clear(if $k % 3 == 0 then $LEG["w"] else (if $k % 3 == 1 then $LEG["P"] else $LEG["r"]));
+        blit(); draw_screen(); nap(0.08);
+    }
+    present_field(0, 0, 1);
+    say("Vexor the Moon Eater", "BEHOLD! I AM THE MOON EATER! I SHALL SWALLOW THE WORLD, ONE BITE AT A TIME! I'M VERY HUNGRY! I HAVEN'T HAD LUNCH!");
+    $r = battle("eater", {bg: "fortress", intro: ["The sky cracks. The floor shakes. A gigantic maw opens in the dark.", "VEXOR THE MOON EATER lunges!"]});
+    if $r != "win" { return nothing; }
+    set_flag("boss:vexor");
+    ending_scene();
+}
+
+function ending_scene {
+    present_field(0, 0, 1);
+    say("Vexor the Moon Eater", "Nooo! Not like this! ...I really should have had lunch. (He shrinks into a very small, very embarrassed skeleton in a cape.)");
+    say("Lord Vexor", "I surrender! I surrender! I'll... I'll take up knitting. I always wanted to knit. Please don't tell the shadows.");
+    say("Princess Zara", "*picks the last lock with a flourish* Finally! Thanks, <N>. I could have done it myself, but the cage was comfy and I wanted to watch.");
+    for each $k from 1 to 10 { px_clear(if $k % 2 == 1 then $LEG["w"] else $LEG["y"]); blit(); draw_screen(); nap(0.07); }
+    say("", "The Moon Shards rise from <N>'s hilt and light up the sky. One by one they fly up, joining across the heavens, until the Moon is whole again, round and bright and shining.");
+    say("Sir Purrcival", "It's... beautiful. I feel strange. Warm. A bit tingly. Oh! My paws! My whiskers! They're... they're... still whiskers. Oh well. The curse needs a thousand years. I'll wait.");
+    say("Princess Zara", "Come on, <N>. Dad's throwing a party. There's cake. A huge cake. It's a Moon cake. Come on! I'll race you!");
+    credits_roll();
+    $G.stage = 9; set_flag("won");
+    $h = $AREAS["starhaven"];
+    $G.retarea = "world"; $G.retx = lm_of("starhaven").x; $G.rety = lm_of("starhaven").y;
+    if $G.mode == "air" { $G.mode = "boat"; }
+    load_area("starhaven", $h.start[1], $h.start[2]);
+    $G.hp = max_hp(); $G.mp = max_mp();
+    present_field(0, 0, 1);
+    note("The adventure is over... but Lumeria is yours to explore. Gather treasure, try the arena, win at slots. THE END. (Thanks for playing!)");
+}
+
+$CREDITS = ["", "M O O N B L A D E", "The Legend of the Broken Moon", "", "",
+  "THE CAST", "", "<N> ........ the Chosen One (who pulled a hilt out of a stone)", "Sir Purrcival ........ cat, knight, coach", "Merrin ........ hermit, wizard, bus rider",
+  "King Bartholomew ........ king, snack enthusiast", "Princess Zara ........ rescuer of herself", "Rook Starfinder ........ outlaw, handling fees", "Gorn the Unwashed ........ barbarian, soup advocate",
+  "General Grumblebolt ........ very bored robot", "Lord Vexor ........ Moonbreaker, now a knitter", "", "",
+  "WHERE THEY ENDED UP", "", "The King ........ declared 'Day', a national holiday", "Rook ........ gave all the acorns back (with a modest handling fee)",
+  "Sir Hopsalot ........ still a frog, now a very stylish one", "Gorn ........ opened a soup restaurant. It is loud.", "Merrin ........ finally caught the bus",
+  "The goat ........ was found. It had been in the stone's shadow all along.", "", "", "Made with love, wst and far too many pixels.", "", "THANK YOU FOR PLAYING!", "", ""];
+function credits_roll {
+    cycle_reset();
+    $th = $BGT["fortress"];
+    $y = 26; $t = 0;
+    while $y > -length($CREDITS) - 2 {
+        $t += 1;
+        bg_frame($th, $t);
+        blit();
+        fill_cells(1, 1, 80, 1, "on #000000");
+        for each $i from 1 to length($CREDITS) by 1 {
+            $ly = floor($y) + $i;
+            if $ly >= 1 and $ly <= 24 { center_text($ly, fmt($CREDITS[$i]), if $i <= 3 then "bold #ffd84a on #12082a" else "bold white on #12082a"); }
+        }
+        draw_screen();
+        if $SCRIPTED { return nothing; }
+        $y -= 0.25;
+        if get_key(0.12) != "" { return nothing; }
+    }
+}
+# ==============================================================================
+#  START-UP: the title screen, the name, the story so far, and the main program
+# ==============================================================================
+# a tiny 5 x 5 pixel alphabet for the title
+$FONT = {A: "01110/10001/11111/10001/10001"; B: "11110/10001/11110/10001/11110"; C: "01111/10000/10000/10000/01111"; D: "11110/10001/10001/10001/11110";
+         E: "11111/10000/11110/10000/11111"; L: "10000/10000/10000/10000/11111"; M: "10001/11011/10101/10001/10001"; N: "10001/11001/10101/10011/10001";
+         O: "01110/10001/10001/10001/01110"; T: "11111/00100/00100/00100/00100"; "!": "00100/00100/00100/00000/00100"; " ": "00000/00000/00000/00000/00000"};
+function big_text $text, $x, $y, $scale, $c1, $c2 {
+    $cx = $x;
+    for each $ch in $text {
+        $g = split($FONT[$ch], "/");
+        for each $j from 1 to 5 {
+            for each $i from 1 to 5 {
+                if $g[$j][$i] == "1" { px_rect($cx + ($i - 1) * $scale, $y + ($j - 1) * $scale, $scale, $scale, if $j <= 2 then $c1 else $c2); }
+            }
+        }
+        $cx += 6 * $scale;
+    }
+}
+function text_width_big $text, $scale { return length($text) * 6 * $scale - $scale; }
+
+function title_scene $t {
+    # a night sky over a cliff; the broken Moon floats above, in five pieces
+    $th = $BGT["fortress"];
+    for each $y from 1 to 48 { $PX[$y] = for each $x from 1 to 80 give (if $y <= 24 then $th.sky[$y][1] else (if $y <= 40 then $th.sky[24][1] else $th.g2)); }
+    for each $i from 1 to 30 { px_put(($i * 53) % 80 + 1, ($i * 19) % 36 + 1, if ($t + $i) % 7 < 5 then $th.white else $th.far); }
+    $bob = round(sin($t * 0.12) * 1.5);
+    disc(66, 34 + $bob, 6, $LEG["W"]); disc(64, 32 + $bob, 2, $LEG["w"]);
+    for each $k from 1 to 5 {
+        $a = $k * 1.2566 + $t * 0.03;
+        disc(66 + round(cos($a) * 11), 34 + $bob + round(sin($a) * 7), 2, $th.yellow);
+    }
+    for each $x from 1 to 80 { $h = 40 + round(2 * sin($x * 0.13) + 1.5 * sin($x * 0.31)); for each $y from $h to 48 by 1 { $PX[$y][$x] = if $y > $h + 1 then $th.mid else $th.g1; } }
+    stamp($SPR.hero.up[1], 12, 32);
+    px_rect(18, 24, 1, 9, $LEG["W"]); px_rect(17, 32, 3, 1, $LEG["y"]);
+    stamp($SPR.cat.down[1], 23, 35);
+    $w1 = text_width_big("MOON", 2); $w2 = text_width_big("BLADE", 2);
+    big_text("MOON", floor((80 - $w1) / 2) + 2, 3, 2, $LEG["k"], $LEG["k"]);
+    big_text("BLADE", floor((80 - $w2) / 2) + 2, 14, 2, $LEG["k"], $LEG["k"]);
+    big_text("MOON", floor((80 - $w1) / 2) + 1, 2, 2, $LEG["y"], $LEG["o"]);
+    big_text("BLADE", floor((80 - $w2) / 2) + 1, 13, 2, $LEG["y"], $LEG["o"]);
+}
+function title_screen {
+    $t = 0; $choice = 1;
+    $has = file_exists($SAVEFILE);
+    $lines = if $has then ["NEW GAME", "CONTINUE", "QUIT"] else ["NEW GAME", "QUIT"];
+    while true {
+        $t += 1;
+        title_scene($t);
+        blit();
+        center_text(12, "T H E   L E G E N D   O F   T H E   B R O K E N   M O O N", "bold #c8d0ff on #12082a");
+        window(29, 15, 20, 3 + length($lines));
+        for each $i from 1 to length($lines) by 1 {
+            text_at(32, 15 + $i, if $i == $choice then "▶" else " ", $S_NAME);
+            text_at(34, 15 + $i, $lines[$i], if $i == $choice then "bold white on #0e1342" else "#b4bce8 on #0e1342");
+        }
+        center_text(24, "arrows: move   ENTER: choose", "#7a84b8 on #000000");
+        draw_screen();
+        $k = get_key(0.1);
+        if $k == "up" and $choice > 1 { $choice -= 1; }
+        else if $k == "down" and $choice < length($lines) { $choice += 1; }
+        else if is_confirm($k) { return $lines[$choice]; }
+        if $SCRIPTED and $t > 3 { return "NEW GAME"; }
+    }
+}
+
+function name_entry {
+    $name = "";
+    $default = "Rowan";
+    $flash = 0;
+    while true {
+        $flash += 1;
+        window(18, 8, 44, 8);
+        text_at(20, 8, " WHAT IS YOUR NAME, HERO? ", $S_NAME);
+        text_at(20, 10, "Type a name (letters only), then press ENTER.", $S_WIN);
+        text_at(20, 12, "Name: " + pad_right($name + (if $flash % 6 < 3 then "_" else " "), 14), "bold white on #0e1342");
+        text_at(20, 14, "(Just press ENTER for '" + $default + "')", $S_DIM);
+        draw_screen();
+        $k = get_key(0.12);
+        if length($k) == 1 and length($name) < 10 and contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", $k) { $name += $k; }
+        else if $k == "backspace" and length($name) > 0 { $name = slice($name, 1, length($name) - 1); }
+        else if $k == "enter" { return if length($name) == 0 then $default else uppercase(slice($name, 1, 1)) + lowercase(slice($name, 2, length($name))); }
+        if $SCRIPTED and $flash > 2 { return $default; }
+    }
+}
+
+# the opening crawl (a long time ago, in a continent far, far away... mostly just the one continent)
+$CRAWL = ["A long time ago,", "in a continent far, far away", "(it was mostly just the one continent),", "", "the MOON broke.", "", "Into five pieces. Rude.", "",
+          "The wicked LORD VEXOR, the Moonbreaker,", "a wizard with a skull for a face,", "a fortress in the sky,", "and a really big cape,", "wants to eat what's left of it.", "",
+          "He has also taken the Princess.", "(She is fine. She is also annoyed.)", "", "Meanwhile, in the village of Pebblebrook,", "it is Sword Pulling Day.", "", "Nobody has ever pulled the sword.", "Not once. Not even the goat.", "", "Today, that changes...", "", ""];
+function intro_crawl {
+    $th = $BGT["fortress"];
+    $y = 26; $t = 0;
+    while $y > -length($CRAWL) {
+        $t += 1;
+        bg_frame($th, $t); blit();
+        for each $i from 1 to length($CRAWL) by 1 {
+            $ly = floor($y) + $i;
+            if $ly >= 1 and $ly <= 24 { center_text($ly, $CRAWL[$i], if $ly < 6 then "#8a6a1a on #12082a" else "bold #ffd84a on #12082a"); }
+        }
+        text_at(60, 24, "press any key to skip", "#7a84b8 on #000000");
+        draw_screen();
+        if $SCRIPTED { return nothing; }
+        $y -= 0.22;
+        if get_key(0.13) != "" { return nothing; }
+    }
+}
+
+function start_up {
+    check_terminal();
+    show "Painting the world of Lumeria... (this takes a moment)";
+    gen_world();
+    finalize_palette();
+    global $HUDROW;
+    $HUDROW = for each $i from 1 to 80 give $HUDID;
+    px_clear(1);
+}
+function main {
+    start_up();
+    fullscreen(true);
+    clear_screen("white on #000000");
+    while true {
+        px_clear(1);
+        $c = title_screen();
+        if $c == "QUIT" { stop; }
+        if $c == "CONTINUE" {
+            if load_game() { load_area($G.area, $G.x, $G.y); field_loop(); if get_or($G, "quit", false) { stop; } }
+            continue;
+        }
+        $name = name_entry();
+        new_game($name);
+        intro_crawl();
+        load_area("pebble", 15, 19);
+        field_loop();
+        if get_or($G, "quit", false) { stop; }
+    }
+    fullscreen(false);
+    show "Thanks for playing MOONBLADE!";
+}
+if function_exists("test_mode") { } else { main(); }

@@ -1,0 +1,9 @@
+# MOONBLADE runtime save data
+moonblade.sav
+
+# Editor and operating-system noise
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
