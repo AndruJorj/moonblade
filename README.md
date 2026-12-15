@@ -111,10 +111,7 @@ moonblade/
 │   └── .gitkeep
 ├── .gitignore
 ├── CHANGELOG.md
-├── CODE_OF_CONDUCT.md
-├── CONTRIBUTING.md
 ├── README.md
-├── SECURITY.md
 └── moonblade.wst
 ```
 
